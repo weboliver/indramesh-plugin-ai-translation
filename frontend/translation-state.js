@@ -44,7 +44,20 @@ export const RUN_POLL_MS = 2000
 // Five tolerated consecutive "no run" answers after a user start: the run row is
 // created inside the worker (tasks.py `runs.begin()`), not by `POST /tasks`.
 export const RUN_START_GRACE_POLLS = 5
-export const UI_BLOCK_CAP = 100
+// The selector steps shared by the schema check and both translation runs.
+// The dropdown offers exactly these four values; the backend accepts the same
+// list and rejects anything else.
+export const RUN_LIMIT_OPTIONS = [100, 200, 500, 1000]
+export const DEFAULT_RUN_LIMIT = 100
+
+function normalizeRunLimit(value) {
+  const limit = Number(value)
+  return RUN_LIMIT_OPTIONS.includes(limit) ? limit : DEFAULT_RUN_LIMIT
+}
+
+// After two minutes in the queued state (or without an attempted-count change
+// while running) the surface shows the worker/stall hint.
+export const WORKER_HINT_MS = 120000
 
 // --- typed error categories (fixed, plugin-owned copy; never raw provider text)
 export const ERROR_CODES = [
@@ -199,14 +212,23 @@ export function proposalsForEligible(rows, eligible) {
 // Panel controller (S1, D-01/D-02/D-04/D-07/D-10/D-15/D-16)
 // ---------------------------------------------------------------------------
 
+// The query parameters of a status read. Without an entity id the read would
+// prove nothing (the endpoint requires both parameters), so callers skip the
+// request instead of sending one that could only answer 422.
+export function statusParamsFor(entityType, entityId) {
+  if (entityId === undefined || entityId === null || entityId === '') return null
+  if (typeof entityType !== 'string' || entityType === '') return null
+  return { translation_type: entityType, entity_id: entityId }
+}
+
 // A side-effect-free presence predicate: one authorized GET decides whether the
 // contribution has anything to deliver (a configured LLM or existing open
 // suggestions). It NEVER delivers a draft; the mounted component does that.
 export async function panelIsPresent({ api, entityType, entityId } = {}) {
+  const params = statusParamsFor(entityType, entityId)
+  if (!params) return false
   try {
-    const response = await api.get(PANEL_STATUS_PATH, {
-      params: { translation_type: entityType, entity_id: entityId },
-    })
+    const response = await api.get(PANEL_STATUS_PATH, { params })
     const data = response?.data ?? {}
     if (data.available === true) return true
     return typeof data.open_count === 'number' && data.open_count > 0
@@ -278,12 +300,12 @@ export function createPanelTranslationController({
   }
 
   // Mount-time reload: deliver existing open suggestions for this entity. Works
-  // with `available === false` (D-16); loading is silent and moves no focus.
+  // with `available === false`; loading is silent and moves no focus.
   async function loadExistingSuggestions() {
+    const params = statusParamsFor(entityType, entityId)
+    if (!params) return { applied: [], skipped: [], rejected: [] }
     try {
-      const response = await api.get(PANEL_SUGGESTIONS_PATH, {
-        params: { translation_type: entityType, entity_id: entityId },
-      })
+      const response = await api.get(PANEL_SUGGESTIONS_PATH, { params })
       return deliver(response?.data, currentEligible())
     } catch (error) {
       // A reload failure is silent; it is never surfaced as a generation error.
@@ -418,8 +440,9 @@ export function normalizeTranslationTypes(value) {
 }
 
 // Sum the server's per-kind rows over the SELECTED kinds only; `requestable` is
-// what a run would actually ask the model for (missing minus waiting).
-export function summarizeSchemaCandidates(items, selected) {
+// what a run would actually ask the model for (missing minus waiting). When the
+// check stopped at its bound, the sums are honest lower bounds.
+export function summarizeSchemaCandidates(items, selected, truncated = false) {
   if (!Array.isArray(items)) return null
   const kinds = new Set(normalizeTranslationTypes(selected))
   let missing = 0
@@ -429,29 +452,98 @@ export function summarizeSchemaCandidates(items, selected) {
     missing += toCount(item.missing)
     waiting += toCount(item.waiting)
   }
-  return { missing, waiting, requestable: Math.max(0, missing - waiting) }
+  return {
+    missing,
+    waiting,
+    requestable: Math.max(0, missing - waiting),
+    truncated: truncated === true,
+  }
+}
+
+// The presentation decision for the result line: the exact number, the empty
+// answer, or an honest lower bound after a truncated check.
+export function schemaMissingDisplay(summary) {
+  if (!summary || typeof summary !== 'object') return null
+  const count = toCount(summary.missing)
+  if (summary.truncated === true) return { key: 'schema.missing.at_least', count }
+  if (count === 0) return { key: 'schema.missing.none', count: 0 }
+  return { key: count === 1 ? 'schema.missing.one' : 'schema.missing.other', count }
 }
 
 // Why the start button is blocked for the current selection, or null when a run
-// may start. A failed count (summary null) never blocks: the run is the gate.
+// may start. A failed or stale count (summary null) never blocks: the run is
+// the gate.
 export function schemaStartBlock({ selected, summary } = {}) {
   if (normalizeTranslationTypes(selected).length === 0) return 'none_selected'
   if (summary && summary.requestable === 0) return 'nothing_missing'
   return null
 }
 
-// The pre-start count for one schema view. A rejected read is a soft failure:
-// the section keeps the start button usable and shows a short notice instead.
-export async function loadSchemaCandidates({ api, schemaId } = {}) {
-  try {
-    const response = await api.get(SCHEMA_CANDIDATES_PATH, {
-      params: { schema_id: schemaId },
-    })
-    const items = response?.data?.items
-    return { ok: true, items: Array.isArray(items) ? items : [] }
-  } catch {
-    return { ok: false, items: null }
+// The query of the on-demand check. `translation_types` is a REPEATED query key
+// (`?translation_types=status&translation_types=object_value`): FastAPI does
+// not read the bracketed array form an unconfigured Axios serializer would
+// emit. A URLSearchParams instance passes through Axios unchanged, and this
+// module stays import-free so `node --test` can load it.
+export function schemaCandidatesQuery({ schemaId, limit, translationTypes } = {}) {
+  const params = new URLSearchParams()
+  if (schemaId !== undefined && schemaId !== null && schemaId !== '') {
+    params.set('schema_id', String(schemaId))
   }
+  params.set('limit', String(normalizeRunLimit(limit)))
+  for (const kind of normalizeTranslationTypes(translationTypes)) {
+    params.append('translation_types', kind)
+  }
+  return params
+}
+
+// One in-flight entry per (schema, limit, sorted selection): a double click or
+// a second caller with the same question shares the running request. The entry
+// is removed when the request settles, so a later click asks the server again;
+// there is no result cache.
+const schemaCandidatesInflight = new Map()
+
+function schemaCandidatesKey(schemaId, limit, translationTypes) {
+  if (schemaId === undefined || schemaId === null || schemaId === '') return null
+  const selection = [...normalizeTranslationTypes(translationTypes)].sort().join(',')
+  return `${schemaId}|${normalizeRunLimit(limit)}|${selection}`
+}
+
+// The on-demand count for one schema view. A rejected read is a soft failure:
+// the caller keeps the start button usable and shows the short failure line.
+export async function loadSchemaCandidates({
+  api,
+  schemaId,
+  limit,
+  translationTypes,
+} = {}) {
+  const appliedLimit = normalizeRunLimit(limit)
+  const key = schemaCandidatesKey(schemaId, appliedLimit, translationTypes)
+  if (key !== null && schemaCandidatesInflight.has(key)) {
+    return schemaCandidatesInflight.get(key)
+  }
+  const request = (async () => {
+    try {
+      const response = await api.get(SCHEMA_CANDIDATES_PATH, {
+        params: schemaCandidatesQuery({ schemaId, limit: appliedLimit, translationTypes }),
+      })
+      const data = response?.data ?? {}
+      const items = data.items
+      return {
+        ok: true,
+        items: Array.isArray(items) ? items : [],
+        truncated: data.truncated === true,
+        limit: RUN_LIMIT_OPTIONS.includes(Number(data.limit))
+          ? Number(data.limit)
+          : appliedLimit,
+      }
+    } catch {
+      return { ok: false, items: null, truncated: false, limit: appliedLimit }
+    } finally {
+      if (key !== null) schemaCandidatesInflight.delete(key)
+    }
+  })()
+  if (key !== null) schemaCandidatesInflight.set(key, request)
+  return request
 }
 
 const TERMINAL_OUTCOMES = new Set(['finished', 'partial', 'provider_stop', 'cancelled', 'failed'])
@@ -487,6 +579,7 @@ export function runOutcomeView(run) {
   const outcome = typeof run?.outcome === 'string' ? run.outcome : 'running'
   const total = Number.isFinite(run?.total) && run.total > 0 ? Math.floor(run.total) : null
   const key = outcome === 'running' ? (total !== null ? 'running' : 'queued') : outcome
+  const inFlight = key === 'queued' || key === 'running'
   return {
     key,
     icon: RUN_ICONS[key] ?? 'info',
@@ -494,12 +587,147 @@ export function runOutcomeView(run) {
     processed: toCount(run?.attempted),
     total,
     determinate: total !== null,
+    // A non-terminal run without a server-sent total gets the honest
+    // indeterminate bar (the real projection never sends `total` today).
+    indeterminate: inFlight && total === null,
+    // Only a queued/running icon spins; a finished circle-check does not.
+    spins: inFlight,
     generated: toCount(run?.generated),
     skipped: toCount(run?.skipped),
     failed: toCount(run?.failed),
     startedAt: run?.started_at ?? null,
     taskId: run?.task_id ?? null,
   }
+}
+
+// The 2-minute worker/stall hint decision (D-14). Pure so node:test can drive an
+// injected clock: `queuedSinceMs` is when the block entered the queued state,
+// `lastProgressAtMs` when `attempted` last changed, `nowMs` the current time.
+export function runHintState({ view, hasRunRow, queuedSinceMs, lastProgressAtMs, nowMs } = {}) {
+  const key = view?.key
+  if (key !== 'queued' && key !== 'running') return null
+  const elapsed = (since) => Number.isFinite(since) && Number.isFinite(nowMs) && nowMs - since >= WORKER_HINT_MS
+  if (key === 'queued') {
+    // A run without a row, or with nothing processed yet, has not started. A
+    // queued run that already attempted items is progressing without a total
+    // and must never be called "waiting for a worker".
+    const notStarted = hasRunRow !== true || view?.processed === 0
+    if (notStarted) return elapsed(queuedSinceMs) ? 'waiting_worker' : null
+  }
+  return elapsed(lastProgressAtMs) ? 'stalled' : null
+}
+
+// Block visibility on a mount: only a `finished` result is ever hideable, and a
+// clean finished run with a known zero counter does not render at all (D-07..D-10).
+// `counterState` distinguishes "known zero" from "not loaded / failed".
+export function runBlockState(view, {
+  counterState = 'loading',
+  openCount = null,
+  dismissedTaskId = null,
+  watched = false,
+} = {}) {
+  const key = view?.key
+  if (key === 'queued' || key === 'running') return { visible: true, dismissible: false }
+  if (key !== 'finished') return { visible: true, dismissible: false }
+  if (
+    dismissedTaskId !== null && dismissedTaskId !== undefined &&
+    view?.taskId !== null && view?.taskId !== undefined &&
+    String(dismissedTaskId) === String(view.taskId)
+  ) {
+    return { visible: false, dismissible: true }
+  }
+  // A run this mount watched reach `finished` stays visible and hideable, also
+  // with zero generated suggestions.
+  if (watched) return { visible: true, dismissible: true }
+  if (counterState === 'ready') return { visible: toCount(openCount) > 0, dismissible: true }
+  if (counterState === 'error') return { visible: true, dismissible: true }
+  return { visible: false, dismissible: false }
+}
+
+// One module-local fill with exactly the host `interpolateDefault` semantics
+// (frontend/src/shared/lib/i18n-defaults.js). The module stays import-free: the
+// plugin-api specifier resolves only through the browser import map and would
+// break `node --test`.
+function fillTemplate(value, variables) {
+  if (typeof value !== 'string') return ''
+  return Object.entries(variables ?? {}).reduce(
+    (text, [name, replacement]) => text.replaceAll(`{{${name}}}`, String(replacement)),
+    value,
+  )
+}
+
+const START_CONFIRM_DEFAULTS = {
+  schemaTitle: 'Translate this schema with AI?',
+  adminTitle: 'Translate the missing texts with AI?',
+  background: 'The translation runs as a background task and takes a few minutes.',
+  schemaScope: 'It covers the selected kinds in every enabled target language, at most {{limit}} items.',
+  adminScopeOne: 'This run covers {{count}} missing text in this filter.',
+  adminScopeOther: 'This run covers {{count}} missing texts in this filter.',
+  adminScopeCapped: 'This run covers {{limit}} of the {{total}} missing texts in this filter. Start another run for the rest.',
+  adminScopeUnknown: 'This run covers the missing texts in this filter, up to {{limit}} per run.',
+  result: 'The result is suggestions for you to review. Nothing is saved automatically, and you can leave this page while it runs.',
+  start: 'Start translation',
+}
+
+// The pre-start confirmation copy. `t` is the plugin translator
+// `(key, fallback) => string`; every call carries the exact English fallback so
+// a missing catalog entry still renders safe text.
+export function buildStartConfirmCopy({ surface = 'schema', eligibleTotal = null, limit, t } = {}) {
+  const translate = typeof t === 'function' ? t : (key, fallback) => fallback
+  const appliedLimit = normalizeRunLimit(limit)
+  const isAdmin = surface === 'admin'
+  const title = isAdmin
+    ? translate('start.confirm.admin.title', START_CONFIRM_DEFAULTS.adminTitle)
+    : translate('start.confirm.schema.title', START_CONFIRM_DEFAULTS.schemaTitle)
+  const background = translate('start.confirm.background', START_CONFIRM_DEFAULTS.background)
+  let scope
+  if (!isAdmin) {
+    scope = fillTemplate(
+      translate('start.confirm.schema.scope', START_CONFIRM_DEFAULTS.schemaScope),
+      { limit: appliedLimit },
+    )
+  } else if (eligibleTotal > appliedLimit) {
+    scope = fillTemplate(
+      translate('start.confirm.admin.scope.capped', START_CONFIRM_DEFAULTS.adminScopeCapped),
+      { limit: appliedLimit, total: eligibleTotal },
+    )
+  } else if (eligibleTotal === 1) {
+    scope = fillTemplate(
+      translate('start.confirm.admin.scope.one', START_CONFIRM_DEFAULTS.adminScopeOne),
+      { count: eligibleTotal },
+    )
+  } else if (eligibleTotal >= 2) {
+    scope = fillTemplate(
+      translate('start.confirm.admin.scope.other', START_CONFIRM_DEFAULTS.adminScopeOther),
+      { count: eligibleTotal },
+    )
+  } else {
+    scope = fillTemplate(
+      translate('start.confirm.admin.scope.unknown', START_CONFIRM_DEFAULTS.adminScopeUnknown),
+      { limit: appliedLimit },
+    )
+  }
+  const result = translate('start.confirm.result', START_CONFIRM_DEFAULTS.result)
+  return {
+    title,
+    message: `${background} ${scope}\n\n${result}`,
+    confirmLabel: translate('start.confirm.start', START_CONFIRM_DEFAULTS.start),
+  }
+}
+
+// A start result carries the scope it captured before its POST. A surface
+// compares it with the scope that is live after the await, so a late answer for
+// a schema or language the user already left is ignored, not rendered. Two
+// fields compared as strings: a numeric schema id equals its route-string form,
+// and a field absent on both sides compares equal. A legacy result without a
+// scope proves nothing (false); a live scope that is gone supersedes everything.
+export function isStartSuperseded(captured, live) {
+  if (!captured || typeof captured !== 'object') return false
+  if (!live || typeof live !== 'object') return true
+  return (
+    String(captured.schemaId ?? '') !== String(live.schemaId ?? '') ||
+    String(captured.language ?? '') !== String(live.language ?? '')
+  )
 }
 
 // A bounded, non-overlapping poll of the latest run for one scope. It stops on
@@ -526,6 +754,9 @@ export function createRunStatusController({
   let idle = false
   let gracePolls = 0
   let awaitedTaskId = null
+  // A start that carries the task id keeps polling until THAT row appears,
+  // also past the grace window and after an older terminal row was on screen.
+  let keepPolling = false
 
   function emit(event) {
     if (typeof onEvent === 'function') onEvent(event)
@@ -538,9 +769,13 @@ export function createRunStatusController({
   // A confirmed "no run" answer (404 or an empty 200 body) is ONE decision
   // point. Inside the post-start grace window it merely counts down and keeps
   // polling; once the window is spent the poller parks instead of asking again
-  // every RUN_POLL_MS for a run that does not exist.
+  // every RUN_POLL_MS for a run that does not exist. A confirmed start with a
+  // known task id keeps polling even past the window (D-14: the polling runs on).
   function noRun() {
-    if (gracePolls > 0) {
+    if (keepPolling) {
+      gracePolls = Math.max(0, gracePolls - 1)
+      idle = false
+    } else if (gracePolls > 0) {
       gracePolls -= 1
       idle = false
     } else {
@@ -561,6 +796,8 @@ export function createRunStatusController({
 
   function stop() {
     stopped = true
+    keepPolling = false
+    awaitedTaskId = null
     cancelPending()
   }
 
@@ -576,10 +813,11 @@ export function createRunStatusController({
       }
       // `latest_for_schema`/`latest_for_language` order by `started_at desc`, so
       // before the worker has created the row a start answers with the PREVIOUS
-      // run. While the grace window is open, a different task id is just as
-      // "not ours yet" as a 404: count it down and do not emit it.
-      if (gracePolls > 0 && awaitedTaskId !== null && String(run.task_id) !== String(awaitedTaskId)) {
-        gracePolls -= 1
+      // run. While a started task is awaited, a different task id is just as
+      // "not ours yet" as a 404: count the grace down, emit nothing and leave
+      // `current` null — a previous run must never be announced as the started one.
+      if (awaitedTaskId !== null && String(run.task_id) !== String(awaitedTaskId)) {
+        if (gracePolls > 0) gracePolls -= 1
         idle = false
         return current
       }
@@ -587,6 +825,7 @@ export function createRunStatusController({
       idle = false
       gracePolls = 0
       awaitedTaskId = null
+      keepPolling = false
       emit({ type: 'run', run: current })
       return current
     } catch (error) {
@@ -605,7 +844,10 @@ export function createRunStatusController({
   }
 
   function scheduleNext() {
-    if (stopped || idle || terminal()) return
+    if (stopped || idle) return
+    // A terminal run parks the poller unless a confirmed start still awaits its
+    // own (not yet created) run row.
+    if (terminal() && !keepPolling) return
     // At most one live timer: a new schedule retires the previous handle
     // instead of orphaning it.
     cancelPending()
@@ -625,8 +867,16 @@ export function createRunStatusController({
     cancelPending()
     stopped = false
     idle = false
+    keepPolling = Boolean(awaitRun && taskId)
     gracePolls = awaitRun ? RUN_START_GRACE_POLLS : 0
     awaitedTaskId = awaitRun && taskId ? taskId : null
+    // A confirmed start with a task id drops whatever run was on screen (often
+    // the previous terminal one) before the first request, so the queued state
+    // is honest from the first render.
+    if (keepPolling) {
+      current = null
+      emit({ type: 'run', run: null })
+    }
     await tick()
     return current
   }
@@ -670,7 +920,7 @@ export function bindResumeOnVisible(controller, { doc, win } = {}) {
 export function createSchemaTranslationController({ api, schemaId, onEvent } = {}) {
   let pending = false
 
-  async function start({ translationTypes } = {}) {
+  async function start({ translationTypes, maxItems } = {}) {
     const selection =
       translationTypes === undefined ? null : normalizeTranslationTypes(translationTypes)
     if (translationTypes !== undefined && selection.length === 0) {
@@ -678,38 +928,31 @@ export function createSchemaTranslationController({ api, schemaId, onEvent } = {
     }
     if (pending) return { ok: false, reason: 'pending' }
     pending = true
+    // The scope this POST belongs to; the surface compares it after the await.
+    const scope = { schemaId }
     try {
       const response = await api.post(TASKS_PATH, {
         tasktype: SCHEMA_TASK_TYPE,
         schema_id: schemaId,
-        plugin_parameters: selection ? { translation_types: selection } : {},
+        plugin_parameters: {
+          ...(selection ? { translation_types: selection } : {}),
+          max_items: normalizeRunLimit(maxItems),
+        },
         current_step: null,
       })
       const task = response?.data ?? null
       if (typeof onEvent === 'function') onEvent({ type: 'started', task })
-      return { ok: true, task }
+      return { ok: true, task, scope }
     } catch (error) {
       const code = classifyTranslationError(error)
-      if (code === null) return { ok: false, reason: 'ignored' }
-      return { ok: false, reason: 'error', code }
+      if (code === null) return { ok: false, reason: 'ignored', scope }
+      return { ok: false, reason: 'error', code, scope }
     } finally {
       pending = false
     }
   }
 
   return { start, isPending: () => pending }
-}
-
-// The schema section is present when the LLM is configured OR the schema has
-// authorized run history. Both reads are bounded; anything else fails closed.
-export async function schemaPresent({ api, schemaId } = {}) {
-  const [availability, history] = await Promise.allSettled([
-    api.get(SCHEMA_AVAILABILITY_PATH),
-    api.get(RUNS_PATH, { params: { schema_id: schemaId } }),
-  ])
-  if (availability.status === 'fulfilled' && availability.value?.data?.available === true) return true
-  if (history.status === 'fulfilled') return true
-  return false
 }
 
 // ---------------------------------------------------------------------------
@@ -736,9 +979,9 @@ export function normalizeUiParams({ language, namespace, namespaceIsNull, search
 }
 
 // Distinguish the two distinct empty states the admin row must show and flag a
-// count above the 100 block cap. Eligibility never depends on the only-missing
-// checkbox.
-export function classifyEligibility(candidates) {
+// count above the chosen run limit. Eligibility never depends on the
+// only-missing checkbox.
+export function classifyEligibility(candidates, limit = DEFAULT_RUN_LIMIT) {
   const eligibleTotal = toCount(candidates?.eligible_total)
   const missingTotal = toCount(candidates?.missing_total)
   let state = 'eligible'
@@ -748,7 +991,7 @@ export function classifyEligibility(candidates) {
     state,
     eligibleTotal,
     missingTotal,
-    overCap: eligibleTotal > UI_BLOCK_CAP,
+    overCap: eligibleTotal > normalizeRunLimit(limit),
     hasMore: candidates?.has_more === true,
   }
 }
@@ -818,9 +1061,11 @@ export function createUiTranslationController({
   api,
   getFilters,
   getScopeRevision,
+  getLimit,
   publishReview,
   leaveReview,
   refreshCatalog,
+  canOpenReviewModal,
   onEvent,
   invalidReasonText,
   schedule,
@@ -830,11 +1075,15 @@ export function createUiTranslationController({
   const cancelFn = typeof cancel === 'function' ? cancel : (handle) => clearTimeout(handle)
 
   let runController = null
+  let runControllerLanguage = null
   let pendingStart = false
   let autoReviewPending = false
   let blocked = false
   let eligibility = null
   let suggestionTotal = 0
+  // 'loading' until the first counter answer; 'ready'/'error' distinguish a
+  // known zero from an unknown one (a failed read must never hide a result).
+  let counterState = 'loading'
   let review = null
   let currentRun = null
   const draftOverrides = new Map()
@@ -849,6 +1098,10 @@ export function createUiTranslationController({
     return normalizeUiParams(filters ?? {})
   }
 
+  function currentLimit() {
+    return normalizeRunLimit(typeof getLimit === 'function' ? getLimit() : DEFAULT_RUN_LIMIT)
+  }
+
   function revision() {
     return typeof getScopeRevision === 'function' ? getScopeRevision() : 0
   }
@@ -857,21 +1110,47 @@ export function createUiTranslationController({
     return review
   }
 
-  function ensureRunController(language) {
-    if (runController !== null) return runController
-    runController = createRunStatusController({
+  // The modal-capability getter (D-02/D-06): read lazily, like `getFilters`, so
+  // the single controller instance sees the additive host prop the surface
+  // currently holds. A host without the prop keeps the table review untouched.
+  function modalCapable() {
+    return typeof canOpenReviewModal === 'function' && canOpenReviewModal() === true
+  }
+
+  // Retire the current run controller race-safely: flip its own flag first, so
+  // a poll that was already in flight cannot emit its row afterwards.
+  function retireRunController() {
+    if (runController === null) return false
+    runController.retire()
+    runController.stop()
+    runController = null
+    runControllerLanguage = null
+    currentRun = null
+    return true
+  }
+
+  function buildRunController(language) {
+    let retired = false
+    let controller = null
+    controller = createRunStatusController({
       api,
       kind: 'ui',
       targetLanguage: language,
       onEvent: (event) => {
+        if (retired) return
         if (event.type === 'run') {
           currentRun = event.run
           emit({ type: 'run', run: event.run })
           if (event.run && isTerminalOutcome(event.run.outcome)) {
-            runController.stop()
+            controller.stop()
             if (autoReviewPending && toCount(event.run.generated) > 0) {
               autoReviewPending = false
-              void enterReview({ focus: false, automatic: true })
+              // A modal-capable host never opens a review by itself (UI-SPEC
+              // §4): the count refresh is the only effect and no session is
+              // published. Without the prop the automatic table review stays
+              // exactly as today.
+              if (modalCapable()) void load()
+              else void enterReview({ focus: false, automatic: true })
             }
           }
         } else if (event.type === 'run_error') {
@@ -881,54 +1160,133 @@ export function createUiTranslationController({
       schedule: scheduleFn,
       cancel: cancelFn,
     })
+    return {
+      start: (options) => controller.start(options),
+      stop: () => controller.stop(),
+      resume: () => controller.resume(),
+      retire: () => {
+        retired = true
+      },
+    }
+  }
+
+  // One language-change entry point that works without a start: retire the old
+  // language's poller and drop its run so its rows can neither be emitted nor
+  // rendered in the new language. Never creates a controller; no-op when the
+  // language did not change.
+  function setLanguage(language) {
+    if (runController === null) return
+    const next = typeof language === 'string' ? language : ''
+    if (runControllerLanguage === next) return
+    if (retireRunController()) emit({ type: 'run', run: null })
+  }
+
+  function ensureRunController(language) {
+    // A start whose language no longer matches the live filters is superseded:
+    // the surface must not poll the left language for this task id.
+    const live = params().target_language
+    if (typeof language !== 'string' || language !== live) return null
+    if (runController !== null) {
+      if (runControllerLanguage === language) return runController
+      if (retireRunController()) emit({ type: 'run', run: null })
+    }
+    runControllerLanguage = language
+    runController = buildRunController(language)
     return runController
+  }
+
+  // Acquire the live language's existing run on mount (D-07/D-09/D-10): build
+  // the same language-bound controller a start uses and start it with no
+  // awaited task, so the first GET happens at once and a queued/running row
+  // renders without a start in this mount. A mount acquisition is not a start:
+  // it never POSTs a task, never publishes or opens a review, and the fresh
+  // acquisition path clears an armed auto-review intent left by an earlier
+  // confirmed start, so an acquired terminal row can never fire it. An existing
+  // poller for the live language is left untouched (it still owns its
+  // keep-polling/awaited task and the start's auto-review intent).
+  function loadRun(language) {
+    const live = params().target_language
+    const target = typeof language === 'string' ? language : live
+    if (typeof target !== 'string' || target === '' || target !== live) {
+      return Promise.resolve(null)
+    }
+    if (runController !== null && runControllerLanguage === target) {
+      return Promise.resolve(currentRun)
+    }
+    const controller = ensureRunController(target)
+    if (controller === null) return Promise.resolve(null)
+    autoReviewPending = false
+    return controller.start()
   }
 
   // Read the current-scope eligibility block and the filter-wide open count.
   async function load() {
     const query = params()
+    const limit = currentLimit()
     const [candidates, suggestions] = await Promise.allSettled([
-      api.get(UI_CANDIDATES_PATH, { params: query }),
+      api.get(UI_CANDIDATES_PATH, { params: { ...query, limit } }),
       api.get(UI_SUGGESTIONS_PATH, { params: query }),
     ])
-    eligibility = candidates.status === 'fulfilled' ? classifyEligibility(candidates.value?.data) : null
+    eligibility =
+      candidates.status === 'fulfilled'
+        ? classifyEligibility(candidates.value?.data, limit)
+        : null
     suggestionTotal = suggestions.status === 'fulfilled' ? toCount(suggestions.value?.data?.total) : 0
-    emit({ type: 'eligibility', eligibility, suggestionTotal })
-    return { eligibility, suggestionTotal }
+    counterState = suggestions.status === 'fulfilled' ? 'ready' : 'error'
+    emit({ type: 'eligibility', eligibility, suggestionTotal, counterState })
+    return { eligibility, suggestionTotal, counterState }
   }
 
   // One deliberate click starts one run for the current language/filter. It
   // never starts the next block on its own.
-  async function start() {
+  async function start({ maxItems } = {}) {
     if (pendingStart) return { ok: false, reason: 'pending' }
     pendingStart = true
+    const query = params()
+    const scope = { language: query.target_language }
+    const limit = normalizeRunLimit(maxItems ?? currentLimit())
     try {
-      const query = params()
       const response = await api.post(TASKS_PATH, {
         tasktype: UI_TASK_TYPE,
-        plugin_parameters: query,
+        plugin_parameters: { ...query, max_items: limit },
         current_step: null,
       })
       const task = response?.data ?? null
-      autoReviewPending = true
       const controller = ensureRunController(query.target_language)
+      if (controller === null) {
+        // The editor language moved while the POST was in flight; the task
+        // belongs to the old language and no poller may be built for it.
+        autoReviewPending = false
+        return { ok: false, reason: 'superseded', task, scope }
+      }
+      autoReviewPending = true
       controller.stop()
       void controller.start({ awaitRun: true, taskId: task?.id ?? null })
       emit({ type: 'started', task })
-      return { ok: true, task }
+      return { ok: true, task, scope }
     } catch (error) {
       const code = classifyTranslationError(error)
-      if (code === null) return { ok: false, reason: 'ignored' }
+      if (code === null) return { ok: false, reason: 'ignored', scope }
       emit({ type: 'start_error', code })
-      return { ok: false, reason: 'error', code }
+      return { ok: false, reason: 'error', code, scope }
     } finally {
       pendingStart = false
     }
   }
 
+  // The Core modal's close signal (D-02/D-06): the host has already dropped its
+  // projection, so clear the plugin's own review and draft overrides, tell the
+  // surface (which unmounts the portal and its outcome block) and refresh the
+  // browse count.
+  function handleReviewClosed() {
+    clearReview()
+    emit({ type: 'review_closed' })
+    void load()
+  }
+
   // Enter the narrowed review view: publish the current ≤100 namespace/key rows
-  // and draft references to the existing table, preserving any local edits. A
-  // scope that has already changed is fenced out.
+  // and draft references to the existing table or the Core modal, preserving any
+  // local edits. A scope that has already changed is fenced out.
   async function enterReview({ focus = true, automatic = false } = {}) {
     const query = params()
     const capturedRevision = revision()
@@ -974,6 +1332,7 @@ export function createUiTranslationController({
             total,
             onDraftChange: setDraftValue,
             onDiscard: discard,
+            onClosed: handleReviewClosed,
           })
         : true
     if (published === false) {
@@ -1044,7 +1403,20 @@ export function createUiTranslationController({
     }
     const outcome = reconcileApplyOutcome(error ? { error } : { response })
     if (outcome.status === 'confirmed') {
-      emit({ type: 'applied', written: outcome.written, skipped: outcome.skipped, invalid: outcome.invalid })
+      // Resolve the display keys before removeSettledRows() drops skipped rows;
+      // the result message must never fall back to the opaque suggestion id.
+      const skippedKeys = (Array.isArray(outcome.results) ? outcome.results : [])
+        .filter((row) => row?.status === 'skipped')
+        .map((row) => review.rows.find((entry) => entry.uiStringId === String(row.suggestion_id))?.key)
+        .filter((key) => typeof key === 'string' && key !== '')
+      outcome.skippedKeys = skippedKeys
+      emit({
+        type: 'applied',
+        written: outcome.written,
+        skipped: outcome.skipped,
+        invalid: outcome.invalid,
+        skippedKeys,
+      })
       if (typeof refreshCatalog === 'function') refreshCatalog()
       removeSettledRows(outcome.results)
       void enterReview({ focus: false })
@@ -1113,16 +1485,20 @@ export function createUiTranslationController({
     return Promise.resolve(null)
   }
 
-  // A new scope always returns to browse: drop the projection and local edits.
+  // A new scope always returns to browse: drop the projection and local edits,
+  // and release an unknown-outcome apply block that no longer protects a scope.
   function clearReview() {
     review = null
     draftOverrides.clear()
     invalidIds.clear()
+    blocked = false
   }
 
   return {
     load,
+    loadRun,
     start,
+    setLanguage,
     enterReview,
     setDraftValue,
     apply,
@@ -1134,6 +1510,7 @@ export function createUiTranslationController({
     blocked: () => blocked,
     getEligibility: () => eligibility,
     getSuggestionTotal: () => suggestionTotal,
+    getCounterState: () => counterState,
     getReview,
     getRun: () => currentRun,
   }

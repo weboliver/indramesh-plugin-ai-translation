@@ -22,9 +22,12 @@ re-exports on the frontend.
 ## Install
 
 The plugin is distributed as its own repository and installed into a running IndraMesh Core stack.
-**Requires IndraMesh Core 1.0.0 or later** (plugin API `1.0.0`). It is a read-only mirror of the
-maintainer's develop repository, so it is **not standalone buildable** today — the plugin SDK ships
-in a later release; the committed bundle in this repository is the supported distribution format.
+**Requires IndraMesh Core 1.0.3 or later** (plugin API `1.0.3`). The schema settings show the AI
+translation surface as a tab named "AI-Translation", so opening a schema's settings sends no plugin
+request until the tab is opened; the interface-text review opens in the Core review modal. It is a
+read-only mirror of the maintainer's develop repository, so it is **not standalone buildable** today
+— the plugin SDK ships in a later release; the committed bundle in this repository is the supported
+distribution format.
 
 **Compose stack** — from the Core checkout root:
 
@@ -105,6 +108,12 @@ extension points `translationPanelActions`, `translationAdminActions`, `schemaSe
 five language catalogs and three scoped styles. No new page and no new nav item. See "Build and
 verify" below.
 
+The schema settings contribution is a tab (`presentation: 'tab'`) named "AI-Translation" and mounts
+only when that tab is opened. The missing-translation check runs only from its Check button, with
+the limit chosen in the dropdown (100, 200, 500 or 1000 items; default 100). The same limit
+dropdown is in the interface translation action and bounds its start; a truncated check result is
+shown as "at least N".
+
 ## HTTP surface
 
 Mounted under `/api/v1/plugins/ai-translation` (Core route-injection prefix, forced auth chain).
@@ -115,22 +124,35 @@ Every route additionally requires the matching AI permission.
 | `GET /data/status?translation_type=&entity_id=` | `ai-translation:data` | `{available, open_count}` for one identity (LLM availability fails closed). |
 | `GET /data/availability` | `ai-translation:data` | Whether a provider-neutral LLM is configured for this process. |
 | `GET /data/open-count` | `ai-translation:data` | Open-suggestion count for a schema scope. |
-| `GET /data/schema-candidates?schema_id=` | `ai-translation:data` | Missing translations per kind for the schema section (authorized entities only; how many already wait for review). |
+| `GET /data/schema-candidates?schema_id=&limit=&translation_types=` | `ai-translation:data` | Missing translations per kind for the schema section (authorized entities only; how many already wait for review; bounded by `limit`, `truncated` when the bound was hit). |
 | `GET /data/schema-suggestions?schema_id=` | `ai-translation:data` | Open suggestions of a schema for the review list (each row authorized; up to 100, `has_more` beyond). |
 | `POST /data/generate` | `ai-translation:data` | Generate field suggestions for the reported empty pairs. |
 | `GET /data/suggestions` | `ai-translation:data` | Read open suggestions for one identity. |
 | `POST /data/apply` | `ai-translation:data` | Commit reviewed drafts with `fill_missing`. |
 | `DELETE /data/suggestions/{id}` | `ai-translation:data` | Discard one data suggestion. |
-| `GET /data/runs` | `ai-translation:data` | Latest schema run summary. |
+| `GET /data/runs` | `ai-translation:data` | Latest schema run summary; `200` with `null` when no run exists. |
 | `GET /ui/status` | `ai-translation:ui` | Language-wide UI run status (independent of the filter). |
-| `GET /ui/candidates` | `ai-translation:ui` | Eligible missing-text count for the current language/filter. |
-| `GET /ui/runs` | `ai-translation:ui` | Latest UI run summary. |
+| `GET /ui/candidates` | `ai-translation:ui` | Eligible missing-text count for the current language/filter, bounded by `limit`. |
+| `GET /ui/runs` | `ai-translation:ui` | Latest UI run summary; `200` with `null` when no run exists. |
 | `GET /ui/suggestions` | `ai-translation:ui` | Open UI suggestions for the current language/filter. |
 | `POST /ui/apply` | `ai-translation:ui` | Commit the displayed UI drafts with `fill_missing`. |
 | `DELETE /ui/suggestions/{id}` | `ai-translation:ui` | Discard one UI suggestion (durable tombstone). |
 
 A bare `GET /data/status` without both query parameters is a `422` and proves nothing; the evidence
 checklist below uses a real disposable `entity_id`.
+
+**Bounded check on demand.** `GET /data/schema-candidates` takes `limit` (one of `100`, `200`,
+`500`, `1000`; absent = `100`) and the repeated `translation_types` query key (for example
+`?translation_types=object_type&translation_types=status`; absent = all six kinds). The walk
+re-reads the authorized page traversal and stops as soon as `limit` entities carry at least one
+pair that still needs a run, so a schema with many missing translations costs at most that many
+entities plus the fully waiting ones between them. The answer carries the applied `limit` and
+`truncated`; when it is `true` the per-kind numbers are lower bounds ("at least"), never exact
+totals. An entity whose missing pairs all already wait for review costs no provider call in a run
+and therefore consumes no slot of the limit. Any other `limit` (or an empty/unknown selection) is
+the fixed `422 input_rejected`. `GET /ui/candidates` takes the same four steps as `limit`
+(absent = `100`); its `eligible_total` and `missing_total` stay whole-filter counts and `has_more`
+refers to the chosen bound.
 
 ## Task types (hidden from the generic Create Task dialog)
 
@@ -141,11 +163,16 @@ the Core task permissions are the real gates.
 ### `ai-translation.schema-bulk`
 
 - `required_permission`: `ai-translation:data`
-- `scope_requirements`: `("schema_id",)` — the schema is the Core task scope; the only start
-  parameter is the optional `translation_types` (1–6 unique values of `object_type`,
-  `object_type_attribute`, `select_option`, `object_value`, `status`, `reference_type`); absent =
-  all six kinds. Statuses and schema-bound reference types are included in a schema run. Never a
+- `scope_requirements`: `("schema_id",)` — the schema is the Core task scope; the start
+  parameters are the optional `translation_types` (1–6 unique values of `object_type`,
+  `object_type_attribute`, `select_option`, `object_value`, `status`, `reference_type`; absent =
+  all six kinds) and the optional `max_items` (one of `100`, `200`, `500`, `1000`; absent =
+  `100`). Statuses and schema-bound reference types are included in a schema run. Never a
   fictitious `schema_id` parameter; `additionalProperties: false`.
+- **Bounded run:** at most `max_items` entities reach the provider; the run then finishes
+  normally at the bound and reports the honest counters. A task started without `max_items`
+  (for example a retry of a task created before the limit existed) still stops at `100`, so no
+  run is unbounded.
 - `admission_permissions`: `("translations:read", "schemas:read")`
 - `steps`: `plan` → `translate` → `finish`
 
@@ -154,6 +181,9 @@ the Core task permissions are the real gates.
 - `required_permission`: `ai-translation:ui`
 - `admission_permissions`: `("translations:read",)`
 - `steps`: `plan` → `translate` → `finish`
+- **Bounded run:** `max_items` (one of `100`, `200`, `500`, `1000`; absent = `100`) bounds the
+  candidate block and the run; the apply ceiling is `1000` (the largest step), so a reviewed
+  biggest block can be committed in one call.
 - Parameter shape (strict; a `namespace` together with `namespace_is_null: true` is rejected):
 
   ```json
@@ -163,7 +193,8 @@ the Core task permissions are the real gates.
       "target_language": {"type": "string", "minLength": 2, "maxLength": 10},
       "namespace": {"type": ["string", "null"], "maxLength": 255},
       "namespace_is_null": {"type": "boolean"},
-      "q": {"type": ["string", "null"], "maxLength": 255}
+      "q": {"type": ["string", "null"], "maxLength": 255},
+      "max_items": {"enum": [100, 200, 500, 1000]}
     },
     "required": ["target_language"],
     "additionalProperties": false
@@ -280,8 +311,9 @@ reconciled.
 - **Provider-neutral:** generation goes only through `ctx.llm`. The plugin adds no vendor client,
   key or provider default. No key means AI off; errors are classified and secret-free.
 - **Three surfaces, no new page:** `translationPanelActions` (field drafts in the existing panel),
-  `schemaSettingsSections` (schema run + honest last-run overview), `translationAdminActions` (UI
-  runs + explicit review/apply in the existing catalog table). No new nav item or dialog.
+  `schemaSettingsSections` (schema run + honest last-run overview, with a plugin-owned review
+  dialog), `translationAdminActions` (UI runs + explicit review/apply; the overlay review opens the
+  Core review modal on Core 1.0.3). The plugin contributes no nav item and no page of its own.
 
 ## Operator evidence checklist
 

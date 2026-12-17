@@ -101,6 +101,24 @@ def _raise_if_cancelled() -> None:
         raise asyncio.CancelledError()
 
 
+def _run_max_items(params) -> int:
+    """The chosen run limit; absent means the default, anything else fails closed.
+
+    The parameter schema already restricts the value to the four offered steps.
+    This second check covers a payload that never passed through it (a retry of
+    a task started before the limit existed carries no value at all) and refuses
+    an unknown one instead of running unbounded.
+    """
+    value = params.get("max_items")
+    if value is None:
+        return planning.DEFAULT_RUN_LIMIT
+    if value not in planning.RUN_LIMITS:
+        raise PluginTaskError(
+            "A translation run limit must be one of the offered steps."
+        )
+    return value
+
+
 async def run_schema_bulk(ctx, task_id, **params):
     """The ``ai-translation.schema-bulk`` runner."""
     schema_id = getattr(ctx.task, "schema_id", None)
@@ -113,6 +131,7 @@ async def run_schema_bulk(ctx, task_id, **params):
         raise PluginTaskError(
             "A schema translation run needs at least one translation kind."
         )
+    max_items = _run_max_items(params)
 
     async with ctx.db() as session:
         lock = await _acquire_run_lock(
@@ -121,19 +140,33 @@ async def run_schema_bulk(ctx, task_id, **params):
         )
         try:
             await _run_schema(
-                ctx, session, task_id, schema_id, translation_types=translation_types
+                ctx,
+                session,
+                task_id,
+                schema_id,
+                translation_types=translation_types,
+                max_items=max_items,
             )
         finally:
             await lock.__aexit__(None, None, None)
     return {"ok": True}
 
 
-async def _run_schema(ctx, session, task_id, schema_id, *, translation_types=None):
+async def _run_schema(
+    ctx,
+    session,
+    task_id,
+    schema_id,
+    *,
+    translation_types=None,
+    max_items=planning.DEFAULT_RUN_LIMIT,
+):
     run_id = await runs.begin(
         session, task_id=task_id, kind=KIND_SCHEMA, schema_id=schema_id
     )
     creator_id = getattr(ctx.task, "creator_id", None)
     attempted = generated = skipped = failed = 0
+    provider_entities = 0
     try:
         await ctx.report_step("plan")
         await ctx.report_progress(processed_objects=0, total_objects=None, force=True)
@@ -162,6 +195,18 @@ async def _run_schema(ctx, session, task_id, schema_id, *, translation_types=Non
                 await ctx.report_progress(processed_objects=attempted, total_objects=None)
                 continue
 
+            # The chosen limit counts entities that reach the provider, so a
+            # fully waiting entity above never uses a slot. Reaching it ends the
+            # run as a normal finish; it is a bound, not a failure.
+            if provider_entities >= max_items:
+                ctx.logger.info(
+                    "ai-translation schema run: stopped at max_items=%d "
+                    "provider_entities=%d",
+                    max_items,
+                    provider_entities,
+                )
+                break
+
             try:
                 proposals, failure = await planning.generate_entity(ctx, pending)
             except planning.ProviderStop as stop:
@@ -184,6 +229,7 @@ async def _run_schema(ctx, session, task_id, schema_id, *, translation_types=Non
                 raise PluginTaskError(str(stop)) from None
 
             attempted += 1
+            provider_entities += 1
             if failure is not None:
                 failed += 1
                 ctx.logger.warning(
@@ -283,6 +329,7 @@ async def run_ui_bulk(ctx, task_id, **params):
     namespace = params.get("namespace")
     namespace_is_null = bool(params.get("namespace_is_null"))
     q = params.get("q")
+    max_items = _run_max_items(params)
 
     async with ctx.db() as session:
         lock = await _acquire_run_lock(
@@ -298,13 +345,24 @@ async def run_ui_bulk(ctx, task_id, **params):
                 namespace,
                 namespace_is_null,
                 q,
+                max_items=max_items,
             )
         finally:
             await lock.__aexit__(None, None, None)
     return {"ok": True}
 
 
-async def _run_ui(ctx, session, task_id, language, namespace, namespace_is_null, q):
+async def _run_ui(
+    ctx,
+    session,
+    task_id,
+    language,
+    namespace,
+    namespace_is_null,
+    q,
+    *,
+    max_items=planning.DEFAULT_RUN_LIMIT,
+):
     run_id = await runs.begin(
         session,
         task_id=task_id,
@@ -327,6 +385,7 @@ async def _run_ui(ctx, session, task_id, language, namespace, namespace_is_null,
             namespace=namespace,
             namespace_is_null=namespace_is_null,
             q=q,
+            limit=max_items,
         )
         items = block["items"]
         total = len(items)

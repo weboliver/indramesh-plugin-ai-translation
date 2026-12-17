@@ -16,8 +16,15 @@
 .aitr-admin .aitr-admin-row {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-start;
+  align-items: center;
   gap: 8px;
+}
+
+.aitr-admin .aitr-admin-limit-label {
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+  color: hsl(var(--foreground));
 }
 
 .aitr-admin .aitr-eligible,
@@ -57,6 +64,31 @@
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+/* Review mode, including the zone portalled into the Core review modal (D-02):
+ * the same .aitr-admin root so this sheet applies inside the dialog, without a
+ * fourth style root. The note lines sit at body size like the UI-SPEC toolbar. */
+.aitr-admin.aitr-admin-review {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.aitr-admin.aitr-admin-review .aitr-review-heading {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.aitr-admin.aitr-admin-review .aitr-review-note,
+.aitr-admin.aitr-admin-review .aitr-review-notice {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.aitr-admin.aitr-admin-review .aitr-review-actions {
+  flex-wrap: wrap;
 }
 
 .aitr-admin .aitr-notice {
@@ -212,15 +244,28 @@
   background: hsl(var(--card));
 }
 
+.aitr-admin .aitr-run-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.aitr-admin .aitr-run-head > button {
+  flex: none;
+}
+
 .aitr-admin .aitr-run-title {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   margin: 0;
   font-size: 14px;
   font-weight: 600;
   line-height: 20px;
   color: hsl(var(--foreground));
+  overflow-wrap: anywhere;
 }
 
 .aitr-admin .aitr-run-title-error {
@@ -260,6 +305,72 @@
   background: hsl(var(--primary));
 }
 
+/* Queued without a known total: an indeterminate 25% segment on the same
+ * track, static under reduced motion (TaskProgress pattern). */
+.aitr-admin .aitr-run-bar-indeterminate {
+  display: block;
+  width: 25%;
+  height: 100%;
+  background: hsl(var(--primary));
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .aitr-admin .aitr-run-bar-indeterminate {
+    animation: aitr-admin-indeterminate 1.5s ease-in-out infinite;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aitr-admin .aitr-run-bar-indeterminate {
+    width: 100%;
+    background: hsl(var(--muted-foreground) / 0.3);
+  }
+}
+
+@keyframes aitr-admin-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(400%);
+  }
+}
+
+/* The 2-minute worker/stall hint: information, not an error. */
+.aitr-admin .aitr-run-hint {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 0 0;
+  border-top: 1px solid hsl(var(--border));
+}
+
+.aitr-admin .aitr-run-hint-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+  color: hsl(var(--foreground));
+}
+
+.aitr-admin .aitr-run-hint-title svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.aitr-admin .aitr-run-hint-body {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 20px;
+  color: hsl(var(--foreground));
+  overflow-wrap: anywhere;
+}
+
 .aitr-admin .aitr-run-started {
   margin: 0;
   font-size: 12px;
@@ -280,7 +391,7 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .aitr-admin .aitr-run-icon {
+  .aitr-admin .aitr-run-icon-spin {
     animation: aitr-admin-spin 1s linear infinite;
   }
 }

@@ -6,11 +6,13 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
+  DEFAULT_RUN_LIMIT,
   GENERATE_TIMEOUT_MS,
   PANEL_APPLY_PATH,
   PANEL_GENERATE_PATH,
   PANEL_STATUS_PATH,
   PANEL_SUGGESTIONS_PATH,
+  RUN_LIMIT_OPTIONS,
   RUN_POLL_MS,
   RUN_START_GRACE_POLLS,
   RUNS_PATH,
@@ -20,10 +22,13 @@ import {
   TASKS_PATH,
   UI_APPLY_PATH,
   UI_CANDIDATES_PATH,
+  UI_RUNS_PATH,
   UI_STATUS_PATH,
   UI_SUGGESTIONS_PATH,
   UI_TASK_TYPE,
+  WORKER_HINT_MS,
   bindResumeOnVisible,
+  buildStartConfirmCopy,
   classifyEligibility,
   classifyTranslationError,
   createPanelTranslationController,
@@ -31,6 +36,7 @@ import {
   createSchemaTranslationController,
   createUiTranslationController,
   dataDiscardPath,
+  isStartSuperseded,
   isTerminalOutcome,
   loadSchemaCandidates,
   normalizeTranslationTypes,
@@ -38,9 +44,13 @@ import {
   panelIsPresent,
   reconcileApplyOutcome,
   retryAllowed,
+  runBlockState,
+  runHintState,
   runOutcomeView,
-  schemaPresent,
+  schemaCandidatesQuery,
+  schemaMissingDisplay,
   schemaStartBlock,
+  statusParamsFor,
   summarizeSchemaCandidates,
   uiDiscardPath,
   uiPresent,
@@ -486,6 +496,8 @@ describe('isTerminalOutcome / runOutcomeView', () => {
     assert.equal(view.determinate, false)
     assert.equal(view.total, null)
     assert.equal(view.processed, 3)
+    assert.equal(view.indeterminate, true)
+    assert.equal(view.spins, true)
   })
 
   it('shows determinate progress only when the total is a positive number', () => {
@@ -494,6 +506,14 @@ describe('isTerminalOutcome / runOutcomeView', () => {
     assert.equal(view.determinate, true)
     assert.equal(view.processed, 18)
     assert.equal(view.total, 40)
+    assert.equal(view.indeterminate, false)
+    assert.equal(view.spins, true)
+  })
+
+  it('spins only a queued or running icon, never a terminal one', () => {
+    assert.equal(runOutcomeView({ outcome: 'finished' }).spins, false)
+    assert.equal(runOutcomeView({ outcome: 'failed' }).spins, false)
+    assert.equal(runOutcomeView({ outcome: 'finished' }).indeterminate, false)
   })
 
   it('maps every terminal outcome to its icon/tone and counters', () => {
@@ -700,7 +720,11 @@ describe('createRunStatusController', () => {
 
     await controller.start({ awaitRun: true, taskId: 'new' })
     assert.equal(api.calls.length, 1)
-    assert.equal(events.length, 0)
+    // A confirmed task-id start drops whatever was on screen before the first
+    // request: exactly one event, its run is null.
+    assert.equal(events.length, 1)
+    assert.deepEqual(events[0], { type: 'run', run: null })
+    assert.equal(events.some((event) => event.run?.task_id === 'old'), false)
     assert.equal(scheduler.jobs.length, 1)
 
     await scheduler.runNext()
@@ -854,6 +878,88 @@ describe('createRunStatusController', () => {
     await pending
     assert.equal(scheduler.jobs.length, 0)
   })
+
+  it('keeps polling after a confirmed start until the run row appears', async () => {
+    const notFound = () => Object.assign(new Error('no run'), { response: { status: 404 } })
+    const api = createFakeApi({ respond: () => Promise.reject(notFound()) })
+    const { controller, scheduler } = buildRunController({ api })
+
+    await controller.start({ awaitRun: true, taskId: 'new' })
+    assert.equal(controller.isIdle(), false)
+    assert.equal(scheduler.jobs.length, 1)
+
+    // More than the five grace answers: a task-id start keeps polling.
+    for (let poll = 0; poll < 8; poll += 1) {
+      assert.equal(scheduler.jobs.length, 1, `poll ${poll}`)
+      await scheduler.runNext()
+      assert.equal(controller.isIdle(), false, `poll ${poll}`)
+    }
+    assert.equal(api.calls.length, 9)
+    assert.equal(scheduler.jobs.length, 1)
+  })
+
+  it('replaces a previous terminal run on a confirmed start', async () => {
+    const oldRow = { data: { task_id: 'old', outcome: 'finished' } }
+    const runs = [
+      ...Array.from({ length: 8 }, () => oldRow),
+      { data: { task_id: 'new', outcome: 'finished', generated: 2 } },
+    ]
+    const { controller, scheduler, events, api } = buildRunController({ runs })
+
+    // The mount load parks on the previous finished run.
+    await controller.start()
+    assert.equal(events.at(-1).run.task_id, 'old')
+    assert.equal(scheduler.jobs.length, 0)
+
+    await controller.start({ awaitRun: true, taskId: 'new' })
+    // The previous run leaves at once and is never announced as the started one.
+    assert.deepEqual(events.at(-1), { type: 'run', run: null })
+    assert.equal(controller.terminal(), false)
+    const eventsAfterStart = events.length
+
+    // Six more answers still return the old row; the poller stays live and the
+    // old row is never re-emitted.
+    for (let poll = 0; poll < 6; poll += 1) {
+      assert.equal(scheduler.jobs.length, 1, `poll ${poll}`)
+      await scheduler.runNext()
+      assert.equal(controller.terminal(), false, `poll ${poll}`)
+      assert.equal(events.slice(eventsAfterStart).some((event) => event.run?.task_id === 'old'), false, `poll ${poll}`)
+    }
+    assert.equal(api.calls.length, 8)
+
+    await scheduler.runNext()
+    assert.equal(events.at(-1).run.task_id, 'new')
+    assert.equal(scheduler.jobs.length, 0)
+  })
+
+  it('ignores a foreign row past the grace window while the started task is awaited', async () => {
+    const notFound = () => Object.assign(new Error('no run'), { response: { status: 404 } })
+    const runs = [notFound(), notFound(), notFound(), notFound(), notFound(), notFound(), { data: { task_id: 'other', outcome: 'running', total: 3 } }, { data: { task_id: 'new', outcome: 'running', total: 3 } }]
+    const { controller, scheduler, events } = buildRunController({ runs })
+
+    await controller.start({ awaitRun: true, taskId: 'new' })
+    for (let poll = 0; poll < 5; poll += 1) await scheduler.runNext()
+
+    // The grace window is spent, but a foreign row is still not ours.
+    await scheduler.runNext()
+    assert.equal(events.some((event) => event.run?.task_id === 'other'), false)
+    assert.equal(controller.terminal(), false)
+    assert.equal(scheduler.jobs.length, 1)
+
+    await scheduler.runNext()
+    assert.equal(events.at(-1).run.task_id, 'new')
+    assert.equal(scheduler.jobs.length, 1)
+  })
+
+  it('parks an idle mount exactly as before', async () => {
+    const api = createFakeApi({ respond: () => Promise.reject({ response: { status: 404 } }) })
+    const { controller, scheduler, events } = buildRunController({ api })
+
+    await controller.start()
+    assert.equal(controller.isIdle(), true)
+    assert.equal(scheduler.jobs.length, 0)
+    assert.deepEqual(events, [{ type: 'run', run: null }])
+  })
 })
 
 describe('createSchemaTranslationController', () => {
@@ -869,7 +975,7 @@ describe('createSchemaTranslationController', () => {
     assert.deepEqual(call.body, {
       tasktype: SCHEMA_TASK_TYPE,
       schema_id: '22222222-2222-2222-2222-222222222222',
-      plugin_parameters: {},
+      plugin_parameters: { max_items: 100 },
       current_step: null,
     })
   })
@@ -885,15 +991,29 @@ describe('createSchemaTranslationController', () => {
     assert.equal(denied.code, 'permission')
   })
 
-  it('sends the selected kinds in canonical order', async () => {
+  it('sends the selected kinds in canonical order and the chosen max_items step', async () => {
     const api = createFakeApi({ respond: () => ({ data: { id: 'task-1' } }) })
     const controller = createSchemaTranslationController({ api, schemaId: 's' })
 
-    const result = await controller.start({ translationTypes: ['status', 'object_type'] })
+    const result = await controller.start({ translationTypes: ['status', 'object_type'], maxItems: 200 })
     assert.equal(result.ok, true)
     assert.deepEqual(api.calls[0].body.plugin_parameters, {
       translation_types: ['object_type', 'status'],
+      max_items: 200,
     })
+
+    await createSchemaTranslationController({ api, schemaId: 's' }).start({ maxItems: 500 })
+    assert.deepEqual(api.calls[1].body.plugin_parameters, { max_items: 500 })
+  })
+
+  it('carries the captured schema scope so a late answer can be ignored', async () => {
+    const api = createFakeApi({ respond: () => ({ data: { id: 'task-1' } }) })
+    const controller = createSchemaTranslationController({ api, schemaId: 'schema-a' })
+
+    const result = await controller.start()
+    assert.deepEqual(result.scope, { schemaId: 'schema-a' })
+    assert.equal(isStartSuperseded(result.scope, { schemaId: 'schema-a' }), false)
+    assert.equal(isStartSuperseded(result.scope, { schemaId: 'schema-b' }), true)
   })
 
   it('refuses an empty selection without any API call', async () => {
@@ -903,6 +1023,148 @@ describe('createSchemaTranslationController', () => {
     const result = await controller.start({ translationTypes: [] })
     assert.deepEqual(result, { ok: false, reason: 'invalid' })
     assert.equal(api.calls.length, 0)
+  })
+})
+
+describe('runHintState — the two-minute worker/stall hint', () => {
+  const queued = (processed = 0) => ({ key: 'queued', processed, total: null })
+  const running = (processed = 4) => ({ key: 'running', processed, total: 10 })
+
+  it('waits for the full two minutes before a worker hint', () => {
+    assert.equal(WORKER_HINT_MS, 120000)
+    // Both queued variants: the row is missing, or nothing was processed yet.
+    assert.equal(runHintState({ view: queued(), hasRunRow: false, queuedSinceMs: 0, nowMs: 119999 }), null)
+    assert.equal(runHintState({ view: queued(), hasRunRow: false, queuedSinceMs: 0, nowMs: 120000 }), 'waiting_worker')
+    assert.equal(runHintState({ view: queued(0), hasRunRow: true, queuedSinceMs: 0, nowMs: 119999 }), null)
+    assert.equal(runHintState({ view: queued(0), hasRunRow: true, queuedSinceMs: 0, nowMs: 120000 }), 'waiting_worker')
+  })
+
+  it('never calls a progressing queued run "waiting for a worker"', () => {
+    assert.equal(runHintState({ view: queued(2), hasRunRow: true, queuedSinceMs: 0, lastProgressAtMs: 0, nowMs: 119999 }), null)
+    assert.equal(runHintState({ view: queued(2), hasRunRow: true, queuedSinceMs: 0, lastProgressAtMs: 0, nowMs: 120000 }), 'stalled')
+  })
+
+  it('stalls a running run after two minutes without a progress change', () => {
+    assert.equal(runHintState({ view: running(), hasRunRow: true, lastProgressAtMs: 1000, nowMs: 120999 }), null)
+    assert.equal(runHintState({ view: running(), hasRunRow: true, lastProgressAtMs: 1000, nowMs: 121000 }), 'stalled')
+  })
+
+  it('shows no stall right after a progress change and nothing outside queued/running', () => {
+    assert.equal(runHintState({ view: running(), hasRunRow: true, lastProgressAtMs: 119000, nowMs: 119005 }), null)
+    assert.equal(runHintState({ view: { key: 'finished', processed: 9 }, lastProgressAtMs: 0, nowMs: 999999 }), null)
+    assert.equal(runHintState({}), null)
+    // A missing clock never invents a hint.
+    assert.equal(runHintState({ view: queued(), hasRunRow: false }), null)
+  })
+})
+
+describe('runBlockState — visibility and dismissibility', () => {
+  const finished = { key: 'finished', taskId: 'task-1', generated: 3 }
+  const running = { key: 'running', taskId: 'task-1', processed: 2 }
+  const queued = { key: 'queued', taskId: 'task-1', processed: 0 }
+
+  it('always shows a non-terminal run and never makes it hideable', () => {
+    assert.deepEqual(runBlockState(queued), { visible: true, dismissible: false })
+    assert.deepEqual(runBlockState(running), { visible: true, dismissible: false })
+  })
+
+  it('derives a mount-time finished run from the counter state', () => {
+    // Ready + 0 open: hidden; ready + >0: visible and hideable.
+    assert.deepEqual(runBlockState(finished, { counterState: 'ready', openCount: 0 }), { visible: false, dismissible: true })
+    assert.deepEqual(runBlockState(finished, { counterState: 'ready', openCount: 3 }), { visible: true, dismissible: true })
+    // A failed read still shows it; while loading it is not flashed.
+    assert.deepEqual(runBlockState(finished, { counterState: 'error', openCount: null }), { visible: true, dismissible: true })
+    assert.deepEqual(runBlockState(finished, { counterState: 'loading', openCount: null }), { visible: false, dismissible: false })
+  })
+
+  it('hides a dismissed finished run and keeps a watched one visible', () => {
+    assert.deepEqual(
+      runBlockState(finished, { counterState: 'ready', openCount: 3, dismissedTaskId: 'task-1' }),
+      { visible: false, dismissible: true },
+    )
+    assert.deepEqual(
+      runBlockState(finished, { counterState: 'ready', openCount: 0, dismissedTaskId: 'other' }),
+      { visible: false, dismissible: true },
+    )
+    // Watched wins over a clean zero: the user just saw it finish.
+    assert.deepEqual(runBlockState(finished, { counterState: 'ready', openCount: 0, watched: true }), { visible: true, dismissible: true })
+  })
+
+  it('never makes another terminal outcome dismissible', () => {
+    for (const key of ['partial', 'provider_stop', 'cancelled', 'failed']) {
+      assert.deepEqual(runBlockState({ key, taskId: 'task-1' }, { counterState: 'ready', openCount: 0 }), {
+        visible: true,
+        dismissible: false,
+      })
+    }
+  })
+})
+
+describe('buildStartConfirmCopy', () => {
+  const fallbackTranslate = (key, fallback) => fallback
+
+  it('composes the schema message from whole sentences with the limit', () => {
+    const copy = buildStartConfirmCopy({ surface: 'schema', limit: 200, t: fallbackTranslate })
+    assert.equal(copy.title, 'Translate this schema with AI?')
+    assert.equal(copy.confirmLabel, 'Start translation')
+    assert.equal(
+      copy.message,
+      'The translation runs as a background task and takes a few minutes. It covers the selected kinds in every enabled target language, at most 200 items.\n\n' +
+        'The result is suggestions for you to review. Nothing is saved automatically, and you can leave this page while it runs.',
+    )
+  })
+
+  it('picks one/other/capped/unknown by the eligible count and the chosen limit', () => {
+    const one = buildStartConfirmCopy({ surface: 'admin', eligibleTotal: 1, limit: 100, t: fallbackTranslate })
+    assert.equal(one.title, 'Translate the missing texts with AI?')
+    assert.match(one.message, /This run covers 1 missing text in this filter\./)
+
+    const other = buildStartConfirmCopy({ surface: 'admin', eligibleTotal: 7, limit: 100, t: fallbackTranslate })
+    assert.match(other.message, /This run covers 7 missing texts in this filter\./)
+
+    const capped = buildStartConfirmCopy({ surface: 'admin', eligibleTotal: 337, limit: 200, t: fallbackTranslate })
+    assert.match(capped.message, /This run covers 200 of the 337 missing texts in this filter\. Start another run for the rest\./)
+
+    const cappedAtDefault = buildStartConfirmCopy({ surface: 'admin', eligibleTotal: 137, t: fallbackTranslate })
+    assert.match(cappedAtDefault.message, /This run covers 100 of the 137 missing texts in this filter\./)
+
+    for (const unknown of [null, undefined, NaN, 0, -3]) {
+      const copy = buildStartConfirmCopy({ surface: 'admin', eligibleTotal: unknown, limit: 500, t: fallbackTranslate })
+      assert.match(copy.message, /This run covers the missing texts in this filter, up to 500 per run\./)
+      assert.equal(copy.message.includes('{{'), false)
+    }
+  })
+
+  it('fills placeholders without the host module', () => {
+    const seen = []
+    const t = (key, fallback) => {
+      seen.push([key, fallback])
+      return fallback
+    }
+    const copy = buildStartConfirmCopy({ surface: 'admin', eligibleTotal: 42, limit: 100, t })
+    assert.ok(seen.some(([key]) => key === 'start.confirm.admin.scope.other'))
+    assert.match(copy.message, /42 missing texts/)
+    assert.equal(copy.message.includes('{{count}}'), false)
+    // No translator still yields safe English copy.
+    const safe = buildStartConfirmCopy({ surface: 'schema' })
+    assert.match(safe.message, /background task/)
+  })
+})
+
+describe('isStartSuperseded', () => {
+  it('compares exactly the schema id and the language, as strings', () => {
+    assert.equal(isStartSuperseded({ schemaId: 12 }, { schemaId: '12' }), false)
+    assert.equal(isStartSuperseded({ language: 'de' }, { language: 'de' }), false)
+    assert.equal(isStartSuperseded({ schemaId: 12, language: 'de' }, { schemaId: '12', language: 'de' }), false)
+    assert.equal(isStartSuperseded({ schemaId: 12 }, { schemaId: 13 }), true)
+    assert.equal(isStartSuperseded({ language: 'de' }, { language: 'fr' }), true)
+  })
+
+  it('treats a missing captured scope as no evidence and a missing live scope as superseded', () => {
+    assert.equal(isStartSuperseded(undefined, { schemaId: 1 }), false)
+    assert.equal(isStartSuperseded(null, { language: 'de' }), false)
+    assert.equal(isStartSuperseded({ schemaId: 1 }, null), true)
+    assert.equal(isStartSuperseded({}, {}), false)
   })
 })
 
@@ -935,11 +1197,19 @@ describe('schema kind selection', () => {
       missing: 5,
       waiting: 3,
       requestable: 2,
+      truncated: false,
     })
     assert.deepEqual(summarizeSchemaCandidates(items, ['object_type']), {
       missing: 9,
       waiting: 4,
       requestable: 5,
+      truncated: false,
+    })
+    assert.deepEqual(summarizeSchemaCandidates(items, ['object_type'], true), {
+      missing: 9,
+      waiting: 4,
+      requestable: 5,
+      truncated: true,
     })
     assert.equal(summarizeSchemaCandidates(null, ['status']), null)
   })
@@ -953,7 +1223,28 @@ describe('schema kind selection', () => {
       missing: 2,
       waiting: 5,
       requestable: 0,
+      truncated: false,
     })
+  })
+
+  it('presents an exact count or honest at-least lower bound', () => {
+    assert.deepEqual(schemaMissingDisplay({ missing: 0, truncated: false }), {
+      key: 'schema.missing.none',
+      count: 0,
+    })
+    assert.deepEqual(schemaMissingDisplay({ missing: 1, truncated: false }), {
+      key: 'schema.missing.one',
+      count: 1,
+    })
+    assert.deepEqual(schemaMissingDisplay({ missing: 7, truncated: false }), {
+      key: 'schema.missing.other',
+      count: 7,
+    })
+    assert.deepEqual(schemaMissingDisplay({ missing: 137, truncated: true }), {
+      key: 'schema.missing.at_least',
+      count: 137,
+    })
+    assert.equal(schemaMissingDisplay(null), null)
   })
 
   it('blocks an empty selection and a fully waiting selection only', () => {
@@ -969,52 +1260,132 @@ describe('schema kind selection', () => {
     )
   })
 
+  it('offers exactly the four limit steps with 100 as default', () => {
+    assert.deepEqual(RUN_LIMIT_OPTIONS, [100, 200, 500, 1000])
+    assert.equal(DEFAULT_RUN_LIMIT, 100)
+  })
+
+  it('builds a repeated translation_types query without the bracketed array form', () => {
+    const params = schemaCandidatesQuery({
+      schemaId: 'schema-1',
+      limit: 200,
+      translationTypes: ['status', 'object_value'],
+    })
+    assert.equal(params.get('schema_id'), 'schema-1')
+    assert.equal(params.get('limit'), '200')
+    assert.deepEqual(params.getAll('translation_types'), ['object_value', 'status'])
+    assert.equal(params.toString().includes('[]'), false)
+    const raw = params.toString().split('&').filter((pair) => pair.startsWith('translation_types='))
+    assert.equal(raw.length, 2)
+  })
+
   it('loads the candidate rows for one schema and fails softly', async () => {
     const items = [{ translation_type: 'status', missing: 1, waiting: 0 }]
-    const api = createFakeApi({ respond: () => ({ data: { items } }) })
+    const api = createFakeApi({
+      respond: () => ({ data: { items, truncated: true, limit: 200 } }),
+    })
 
-    const loaded = await loadSchemaCandidates({ api, schemaId: 'schema-1' })
-    assert.equal(loaded.ok, true)
-    assert.deepEqual(loaded.items, items)
+    const loaded = await loadSchemaCandidates({
+      api,
+      schemaId: 'schema-1',
+      limit: 200,
+      translationTypes: ['status'],
+    })
+    assert.deepEqual(loaded, { ok: true, items, truncated: true, limit: 200 })
     assert.equal(api.calls[0].method, 'get')
     assert.equal(api.calls[0].path, SCHEMA_CANDIDATES_PATH)
-    assert.deepEqual(api.calls[0].config, { params: { schema_id: 'schema-1' } })
+    assert.ok(api.calls[0].config.params instanceof URLSearchParams)
+    assert.equal(api.calls[0].config.params.get('schema_id'), 'schema-1')
+    assert.equal(api.calls[0].config.params.get('limit'), '200')
+    assert.deepEqual(api.calls[0].config.params.getAll('translation_types'), ['status'])
 
     const failing = createFakeApi({ respond: () => Promise.reject({ response: { status: 403 } }) })
-    assert.deepEqual(await loadSchemaCandidates({ api: failing, schemaId: 'schema-1' }), {
-      ok: false,
-      items: null,
+    assert.deepEqual(
+      await loadSchemaCandidates({ api: failing, schemaId: 'schema-1', limit: 100 }),
+      { ok: false, items: null, truncated: false, limit: 100 },
+    )
+  })
+
+  it('shares one in-flight request per key and asks again after it settles', async () => {
+    const gate = deferred()
+    const api = createFakeApi({
+      respond: (entry) => {
+        if (entry.path === SCHEMA_CANDIDATES_PATH) return gate.promise
+        return { data: null }
+      },
     })
+    const first = loadSchemaCandidates({
+      api,
+      schemaId: 'schema-1',
+      limit: 200,
+      translationTypes: ['status', 'object_type'],
+    })
+    const second = loadSchemaCandidates({
+      api,
+      schemaId: 'schema-1',
+      limit: 200,
+      translationTypes: ['object_type', 'status'],
+    })
+    assert.equal(api.calls.length, 1)
+
+    const differentLimit = loadSchemaCandidates({
+      api,
+      schemaId: 'schema-1',
+      limit: 500,
+      translationTypes: ['status', 'object_type'],
+    })
+    assert.equal(api.calls.length, 2)
+
+    gate.resolve({ data: { items: [], truncated: false, limit: 200 } })
+    const [a, b, c] = await Promise.all([first, second, differentLimit])
+    assert.deepEqual(a, { ok: true, items: [], truncated: false, limit: 200 })
+    assert.deepEqual(b, a)
+    assert.equal(c.ok, true)
+
+    await loadSchemaCandidates({
+      api,
+      schemaId: 'schema-1',
+      limit: 200,
+      translationTypes: ['status', 'object_type'],
+    })
+    assert.equal(api.calls.length, 3)
+  })
+
+  it('shares a failed request as ok:false with both callers and without a schema id skips the map', async () => {
+    const gate = deferred()
+    const api = createFakeApi({
+      respond: (entry) => {
+        if (entry.path === SCHEMA_CANDIDATES_PATH) return gate.promise
+        return { data: null }
+      },
+    })
+    const first = loadSchemaCandidates({ api, schemaId: 'schema-1', limit: 100, translationTypes: ['status'] })
+    const second = loadSchemaCandidates({ api, schemaId: 'schema-1', limit: 100, translationTypes: ['status'] })
+    gate.reject({ response: { status: 500 } })
+    const [a, b] = await Promise.all([first, second])
+    assert.equal(a.ok, false)
+    assert.equal(b.ok, false)
+    assert.equal(api.calls.length, 1)
+
+    const noId = createFakeApi({ respond: () => ({ data: { items: [], truncated: false, limit: 100 } }) })
+    await Promise.all([
+      loadSchemaCandidates({ api: noId, limit: 100, translationTypes: ['status'] }),
+      loadSchemaCandidates({ api: noId, limit: 100, translationTypes: ['status'] }),
+    ])
+    assert.equal(noId.calls.length, 2)
   })
 })
 
-describe('schemaPresent', () => {
-  it('is present when the LLM is configured', async () => {
-    const api = createFakeApi({ respond: (entry) => {
-      if (entry.path.endsWith('/data/availability')) return { data: { available: true } }
-      return Promise.reject({ response: { status: 404 } })
-    } })
-    assert.equal(await schemaPresent({ api, schemaId: 's' }), true)
-  })
-
-  it('is present for authorized run history without a configured LLM', async () => {
-    const api = createFakeApi({ respond: (entry) => {
-      if (entry.path.endsWith('/data/availability')) return { data: { available: false } }
-      if (entry.path === RUNS_PATH) return { data: { outcome: 'finished' } }
-      return Promise.reject({ response: { status: 404 } })
-    } })
-    assert.equal(await schemaPresent({ api, schemaId: 's' }), true)
-  })
-
-  it('is absent with no LLM and no history, and fails closed', async () => {
-    const empty = createFakeApi({ respond: (entry) => {
-      if (entry.path.endsWith('/data/availability')) return { data: { available: false } }
-      return Promise.reject({ response: { status: 404 } })
-    } })
-    assert.equal(await schemaPresent({ api: empty, schemaId: 's' }), false)
-
-    const failing = createFakeApi({ respond: () => Promise.reject({ response: { status: 500 } }) })
-    assert.equal(await schemaPresent({ api: failing, schemaId: 's' }), false)
+describe('statusParamsFor', () => {
+  it('builds the status query only when both entity type and id exist', () => {
+    assert.deepEqual(statusParamsFor('object_type', 'e-1'), {
+      translation_type: 'object_type',
+      entity_id: 'e-1',
+    })
+    assert.equal(statusParamsFor('object_type', null), null)
+    assert.equal(statusParamsFor('object_type', undefined), null)
+    assert.equal(statusParamsFor('object_type', ''), null)
+    assert.equal(statusParamsFor('', 'e-1'), null)
   })
 })
 
@@ -1072,11 +1443,20 @@ describe('classifyEligibility', () => {
     assert.equal(classifyEligibility({ eligible_total: 4, missing_total: 9 }).state, 'eligible')
   })
 
-  it('flags a count above the 100 block cap without starting the next block', () => {
+  it('flags a count above the chosen run limit without starting the next block', () => {
     const result = classifyEligibility({ eligible_total: 137, missing_total: 137, has_more: true })
     assert.equal(result.overCap, true)
     assert.equal(result.eligibleTotal, 137)
     assert.equal(result.hasMore, true)
+
+    assert.equal(
+      classifyEligibility({ eligible_total: 137, missing_total: 137 }, 200).overCap,
+      false,
+    )
+    assert.equal(
+      classifyEligibility({ eligible_total: 250, missing_total: 250 }, 200).overCap,
+      true,
+    )
   })
 })
 
@@ -1180,9 +1560,61 @@ describe('createUiTranslationController — eligibility and one deliberate start
     assert.equal(state.eligibility.state, 'eligible')
     assert.equal(state.eligibility.eligibleTotal, 3)
     assert.equal(state.suggestionTotal, 1)
+    assert.equal(state.counterState, 'ready')
+    assert.equal(events.at(-1).counterState, 'ready')
     const candidates = api.calls.find((c) => c.path === UI_CANDIDATES_PATH)
     assert.equal(candidates.config.params.target_language, 'de')
+    assert.equal(candidates.config.params.limit, 100)
     assert.equal(events.at(-1).type, 'eligibility')
+  })
+
+  it('sends the configured limit to ui/candidates and max_items on start', async () => {
+    const api = createFakeApi({
+      respond: (entry) => {
+        if (entry.path === UI_CANDIDATES_PATH) {
+          return { data: { items: [], eligible_total: 250, missing_total: 250, has_more: false } }
+        }
+        if (entry.path === UI_SUGGESTIONS_PATH) return { data: { items: [], total: 0 } }
+        if (entry.path === TASKS_PATH) return { data: { id: 'task-1' } }
+        return { data: null }
+      },
+    })
+    const { controller } = buildUiController({
+      api,
+      controller: { getLimit: () => 200 },
+    })
+
+    const state = await controller.load()
+    assert.equal(state.eligibility.overCap, true)
+    const candidates = api.calls.find((c) => c.path === UI_CANDIDATES_PATH)
+    assert.equal(candidates.config.params.limit, 200)
+    const suggestions = api.calls.find((c) => c.path === UI_SUGGESTIONS_PATH)
+    assert.equal('limit' in suggestions.config.params, false)
+
+    await controller.start()
+    const startCalls = api.calls.filter((c) => c.path === TASKS_PATH)
+    assert.equal(startCalls[0].body.plugin_parameters.max_items, 200)
+
+    await controller.start({ maxItems: 500 })
+    const startAfter = api.calls.filter((c) => c.path === TASKS_PATH)
+    assert.equal(startAfter[1].body.plugin_parameters.max_items, 500)
+  })
+
+  it('never conflates a failed counter read with a known zero', async () => {
+    const api = createFakeApi({
+      respond: (entry) => {
+        if (entry.path === UI_CANDIDATES_PATH) return { data: { items: [], eligible_total: 0, missing_total: 0, has_more: false } }
+        if (entry.path === UI_SUGGESTIONS_PATH) return Promise.reject({ response: { status: 500 } })
+        return { data: null }
+      },
+    })
+    const { controller, events } = buildUiController({ api })
+
+    const state = await controller.load()
+    assert.equal(state.suggestionTotal, 0)
+    assert.equal(state.counterState, 'error')
+    assert.equal(events.at(-1).counterState, 'error')
+    assert.equal(controller.getCounterState(), 'error')
   })
 
   it('starts exactly one run for the current language/filter and never auto-continues', async () => {
@@ -1195,7 +1627,13 @@ describe('createUiTranslationController — eligibility and one deliberate start
     assert.equal(startCalls.length, 1)
     assert.deepEqual(startCalls[0].body, {
       tasktype: UI_TASK_TYPE,
-      plugin_parameters: { target_language: 'de', namespace: null, namespace_is_null: false, q: null },
+      plugin_parameters: {
+        target_language: 'de',
+        namespace: null,
+        namespace_is_null: false,
+        q: null,
+        max_items: 100,
+      },
       current_step: null,
     })
     // A terminal run must not silently start the next block.
@@ -1245,9 +1683,12 @@ describe('createUiTranslationController — eligibility and one deliberate start
   })
 
   it('exposes resume delegated to its run controller', async () => {
+    // A start without a task id keeps today's grace-then-park semantics, so the
+    // resume delegation stays observable (with keep-polling set, resume would
+    // be a no-op by design).
     const api = createFakeApi({
       respond: (entry) => {
-        if (entry.path === TASKS_PATH) return { data: { id: 'task-ui-2' } }
+        if (entry.path === TASKS_PATH) return { data: {} }
         if (entry.path === 'plugins/ai-translation/ui/runs') {
           return Promise.reject({ response: { status: 404 } })
         }
@@ -1268,6 +1709,290 @@ describe('createUiTranslationController — eligibility and one deliberate start
     await controller.resume()
     assert.equal(runCalls(), before + 1)
     assert.equal(scheduler.jobs.length, 0)
+  })
+})
+
+describe('createUiTranslationController — editor language changes', () => {
+  it('retires the old poller on a language switch and starts the new language clean', async () => {
+    const gate = deferred()
+    let runCalls = 0
+    const api = createFakeApi({
+      respond: (entry) => {
+        if (entry.path === TASKS_PATH) return { data: { id: 'task-de' } }
+        if (entry.path === 'plugins/ai-translation/ui/runs') {
+          runCalls += 1
+          if (runCalls === 1) return { data: { task_id: 'task-de', outcome: 'running', attempted: 1, total: 4 } }
+          return gate.promise
+        }
+        return { data: null }
+      },
+    })
+    const { controller, events, scheduler, setFilters } = buildUiController({ api })
+
+    await controller.start()
+    await flush()
+    assert.equal(scheduler.jobs.length, 1)
+
+    // One answer is still in flight when the language changes.
+    const pendingPoll = scheduler.runNext()
+    const runCallsBeforeSwitch = api.calls.filter((call) => call.path === 'plugins/ai-translation/ui/runs').length
+    controller.setLanguage('fr')
+    const switchIndex = events.length
+    assert.deepEqual(events.at(-1), { type: 'run', run: null })
+
+    gate.resolve({ data: { task_id: 'task-de', outcome: 'finished', generated: 2 } })
+    await pendingPoll
+
+    // The old job is cancelled, the in-flight answer discarded, exactly one
+    // null run emitted and no event after the switch carries the old task id.
+    assert.equal(scheduler.jobs.length, 0)
+    assert.equal(events.slice(switchIndex - 1).filter((event) => event.type === 'run' && event.run === null).length, 1)
+    assert.equal(events.slice(switchIndex).some((event) => event.run?.task_id === 'task-de'), false)
+
+    // The next start belongs to the new language only.
+    setFilters({ language: 'fr', namespace: undefined, namespaceIsNull: false, search: '' })
+    await controller.start()
+    const startCalls = api.calls.filter((call) => call.path === TASKS_PATH)
+    assert.equal(startCalls.length, 2)
+    assert.equal(startCalls[1].body.plugin_parameters.target_language, 'fr')
+    const runLanguages = api.calls
+      .filter((call) => call.path === 'plugins/ai-translation/ui/runs')
+      .map((call) => call.config.params.target_language)
+    assert.deepEqual(runLanguages.slice(0, runCallsBeforeSwitch), Array(runCallsBeforeSwitch).fill('de'))
+    assert.deepEqual(runLanguages.slice(runCallsBeforeSwitch), ['fr'])
+  })
+
+  it('ignores an in-flight start whose language changed before the POST resolved', async () => {
+    const gate = deferred()
+    let taskCalls = 0
+    const api = createFakeApi({
+      respond: (entry) => {
+        if (entry.path === TASKS_PATH) {
+          taskCalls += 1
+          if (taskCalls === 1) return gate.promise
+          return { data: { id: 'task-fr' } }
+        }
+        if (entry.path === 'plugins/ai-translation/ui/runs') {
+          return { data: { task_id: 'task-fr', outcome: 'running', attempted: 0, total: 3 } }
+        }
+        return { data: null }
+      },
+    })
+    const { controller, events, setFilters } = buildUiController({ api })
+
+    const pendingStart = controller.start()
+    // The editor language moves while the de POST is still unresolved.
+    controller.setLanguage('fr')
+    setFilters({ language: 'fr', namespace: undefined, namespaceIsNull: false, search: '' })
+    gate.resolve({ data: { id: 'task-de' } })
+
+    const result = await pendingStart
+    assert.equal(result.ok, false)
+    assert.equal(result.reason, 'superseded')
+    assert.equal(result.task.id, 'task-de')
+    assert.deepEqual(result.scope, { language: 'de' })
+    assert.equal(isStartSuperseded(result.scope, { language: 'fr' }), true)
+    assert.equal(isStartSuperseded(result.scope, { language: 'de' }), false)
+
+    // No controller for the left language was ever built and no de row emitted.
+    assert.equal(
+      api.calls.some(
+        (call) => call.path === 'plugins/ai-translation/ui/runs' && call.config.params.target_language === 'de',
+      ),
+      false,
+    )
+    assert.equal(events.some((event) => event.run?.task_id === 'task-de'), false)
+
+    // The next start posts the new language and polls it.
+    await controller.start()
+    const startCalls = api.calls.filter((call) => call.path === TASKS_PATH)
+    assert.equal(startCalls[1].body.plugin_parameters.target_language, 'fr')
+    assert.equal(
+      api.calls.some(
+        (call) => call.path === 'plugins/ai-translation/ui/runs' && call.config.params.target_language === 'fr',
+      ),
+      true,
+    )
+  })
+})
+
+describe('createUiTranslationController — mount-time run acquisition', () => {
+  it('reads the existing run for the live language on mount and shows it without a start', async () => {
+    let runs = 0
+    const api = createFakeApi({
+      respond: (entry) => {
+        if (entry.path === UI_RUNS_PATH) {
+          runs += 1
+          if (runs === 1) {
+            return { data: { task_id: 'task-existing-1', kind: 'ui', target_language: 'de', outcome: 'running', attempted: 1, generated: 0 } }
+          }
+          return { data: { task_id: 'task-existing-1', kind: 'ui', target_language: 'de', outcome: 'finished', attempted: 3, generated: 2 } }
+        }
+        if (entry.path === TASKS_PATH) return { data: { id: 'task-unexpected' } }
+        return { data: null }
+      },
+    })
+    const { controller, events, scheduler } = buildUiController({ api })
+
+    const shown = await controller.loadRun('de')
+
+    assert.equal(shown.task_id, 'task-existing-1')
+    const runCalls = api.calls.filter((call) => call.path === UI_RUNS_PATH)
+    assert.equal(runCalls.length, 1)
+    assert.equal(runCalls[0].config.params.target_language, 'de')
+    const runEvents = events.filter((event) => event.type === 'run' && event.run !== null)
+    assert.equal(runEvents.length, 1)
+    assert.equal(runEvents[0].run.task_id, 'task-existing-1')
+    assert.equal(scheduler.jobs.length, 1)
+    assert.equal(scheduler.jobs[0].ms, RUN_POLL_MS)
+    assert.equal(api.calls.filter((call) => call.path === TASKS_PATH).length, 0)
+
+    await scheduler.runNext()
+    assert.equal(events.at(-1).run.outcome, 'finished')
+    assert.equal(scheduler.jobs.length, 0)
+  })
+
+  it('never starts a task and never publishes a review on a mount acquisition', async () => {
+    const api = createFakeApi({
+      respond: (entry) => {
+        if (entry.path === UI_RUNS_PATH) {
+          return { data: { task_id: 'task-existing-2', kind: 'ui', target_language: 'de', outcome: 'finished', attempted: 3, generated: 3, skipped: 0, failed: 0 } }
+        }
+        if (entry.path === TASKS_PATH) return { data: { id: 'task-unexpected' } }
+        return { data: null }
+      },
+    })
+    const { controller, events, published } = buildUiController({ api })
+
+    const acquired = await controller.loadRun('de')
+
+    assert.equal(acquired.generated, 3)
+    assert.equal(api.calls.filter((call) => call.path === TASKS_PATH).length, 0)
+    assert.equal(api.calls.filter((call) => call.path === UI_SUGGESTIONS_PATH).length, 0)
+    assert.equal(published.length, 0)
+    assert.equal(events.some((event) => event.type === 'review'), false)
+  })
+
+  it('leaves a run poller that already exists for the language alone', async () => {
+    const api = createFakeApi({
+      respond: (entry) => {
+        if (entry.path === TASKS_PATH) return { data: { id: 'task-live-1' } }
+        if (entry.path === UI_RUNS_PATH) {
+          return { data: { task_id: 'task-live-1', kind: 'ui', target_language: 'de', outcome: 'running', attempted: 1 } }
+        }
+        return { data: null }
+      },
+    })
+    const { controller, scheduler } = buildUiController({ api })
+
+    await controller.start()
+    await flush()
+    const runCalls = () => api.calls.filter((call) => call.path === UI_RUNS_PATH).length
+    const before = runCalls()
+    const jobsBefore = scheduler.jobs.length
+
+    const result = await controller.loadRun('de')
+
+    assert.equal(result.task_id, 'task-live-1')
+    assert.equal(runCalls(), before)
+    assert.equal(scheduler.jobs.length, jobsBefore)
+  })
+
+  it('builds nothing for a language the live filters no longer point at', async () => {
+    const { controller, api } = buildUiController()
+
+    assert.equal(await controller.loadRun('fr'), null)
+    assert.equal(await controller.loadRun(''), null)
+    assert.equal(api.calls.length, 0)
+  })
+
+  it('re-acquires the new language after setLanguage retired the old poller', async () => {
+    let runs = 0
+    const api = createFakeApi({
+      respond: (entry) => {
+        if (entry.path === UI_RUNS_PATH) {
+          runs += 1
+          if (runs === 1) {
+            return { data: { task_id: 'task-de', kind: 'ui', target_language: 'de', outcome: 'running', attempted: 1 } }
+          }
+          return { data: { task_id: 'task-fr', kind: 'ui', target_language: 'fr', outcome: 'running', attempted: 0 } }
+        }
+        return { data: null }
+      },
+    })
+    const { controller, events, scheduler, setFilters } = buildUiController({ api })
+
+    await controller.loadRun('de')
+    setFilters({ language: 'fr', namespace: undefined, namespaceIsNull: false, search: '' })
+    controller.setLanguage('fr')
+    const switchIndex = events.length
+
+    const acquired = await controller.loadRun('fr')
+
+    assert.equal(acquired.task_id, 'task-fr')
+    const runCalls = api.calls.filter((call) => call.path === UI_RUNS_PATH)
+    assert.equal(runCalls.filter((call) => call.config.params.target_language === 'fr').length, 1)
+    assert.equal(events.slice(switchIndex).some((event) => event.run?.task_id === 'task-de'), false)
+    assert.equal(events.slice(switchIndex).some((event) => event.run?.task_id === 'task-fr'), true)
+    // The retired language's poll handle was cancelled; only the new run polls.
+    assert.ok(scheduler.cancelled.length >= 1)
+  })
+
+  it('re-checks an idle mount acquisition once on resume', async () => {
+    const api = createFakeApi({ respond: () => Promise.reject({ response: { status: 404 } }) })
+    const { controller, scheduler } = buildUiController({ api })
+    const runCalls = () => api.calls.filter((call) => call.path === UI_RUNS_PATH).length
+
+    assert.equal(await controller.loadRun('de'), null)
+    assert.equal(runCalls(), 1)
+    assert.equal(scheduler.jobs.length, 0)
+
+    await controller.resume()
+    assert.equal(runCalls(), 2)
+    assert.equal(scheduler.jobs.length, 0)
+  })
+
+  it('does not fire an armed auto-review from an acquired row', async () => {
+    let runs = 0
+    const api = createFakeApi({
+      respond: (entry) => {
+        if (entry.path === TASKS_PATH) return { data: { id: 'task-de-armed' } }
+        if (entry.path === UI_RUNS_PATH) {
+          runs += 1
+          if (runs === 1) {
+            return { data: { task_id: 'task-de-armed', kind: 'ui', target_language: 'de', outcome: 'failed', attempted: 1, generated: 0 } }
+          }
+          return { data: { task_id: 'task-fr-existing', kind: 'ui', target_language: 'fr', outcome: 'finished', attempted: 3, generated: 3, skipped: 0, failed: 0 } }
+        }
+        return { data: null }
+      },
+    })
+    const { controller, events, published, setFilters } = buildUiController({ api })
+
+    // A confirmed start whose awaited row is terminal failed leaves the
+    // auto-review intent armed (generated stays 0).
+    await controller.start()
+    await flush()
+    assert.equal(published.length, 0)
+    assert.equal(events.some((event) => event.type === 'run' && event.run?.outcome === 'failed'), true)
+
+    setFilters({ language: 'fr', namespace: undefined, namespaceIsNull: false, search: '' })
+    controller.setLanguage('fr')
+    const suggestionCalls = () => api.calls.filter((call) => call.path === UI_SUGGESTIONS_PATH).length
+    const candidateCalls = () => api.calls.filter((call) => call.path === UI_CANDIDATES_PATH).length
+    const suggestionsBefore = suggestionCalls()
+    const candidatesBefore = candidateCalls()
+    const eventsBefore = events.length
+
+    const acquired = await controller.loadRun('fr')
+
+    assert.equal(acquired.task_id, 'task-fr-existing')
+    // The armed intent was cleared: neither the non-modal automatic table
+    // review nor the modal-capable count refresh ran for the acquired row.
+    assert.equal(published.length, 0)
+    assert.equal(suggestionCalls(), suggestionsBefore)
+    assert.equal(candidateCalls(), candidatesBefore)
+    assert.equal(events.slice(eventsBefore).some((event) => event.type === 'review'), false)
   })
 })
 
@@ -1421,6 +2146,115 @@ describe('createUiTranslationController — explicit existing-table review/apply
     assert.equal(published.at(-1).drafts[0].value, 'Einstellungen')
   })
 
+  it('resets the unknown-outcome apply block when clearReview leaves the review', async () => {
+    const api = createFakeApi({
+      respond: (entry) => {
+        if (entry.path === UI_SUGGESTIONS_PATH) return { data: { items: [UI_SUGGESTION], total: 1 } }
+        if (entry.path === UI_APPLY_PATH) {
+          return Promise.reject({ response: { status: 503, data: { detail: { code: 'outcome_unknown' } } } })
+        }
+        return { data: null }
+      },
+    })
+    const { controller } = buildUiController({ api })
+    await controller.enterReview()
+
+    await controller.apply()
+    assert.equal(controller.blocked(), true)
+
+    controller.clearReview()
+    assert.equal(controller.blocked(), false)
+  })
+
+  it('returns the display keys of skipped rows before the review rows are settled', async () => {
+    const api = createFakeApi({
+      respond: (entry) => {
+        if (entry.path === UI_SUGGESTIONS_PATH) return { data: { items: [UI_SUGGESTION], total: 1 } }
+        if (entry.path === UI_APPLY_PATH) {
+          return {
+            data: {
+              written: 0,
+              skipped: 1,
+              invalid: 0,
+              results: [{ suggestion_id: UI_SUGGESTION.suggestion_id, status: 'skipped', reason: 'superseded' }],
+            },
+          }
+        }
+        return { data: null }
+      },
+    })
+    const { controller, events } = buildUiController({ api })
+    await controller.enterReview()
+
+    const outcome = await controller.apply()
+    assert.equal(outcome.status, 'confirmed')
+    assert.deepEqual(outcome.skippedKeys, ['nav.settings'])
+    assert.deepEqual(events.find((event) => event.type === 'applied').skippedKeys, ['nav.settings'])
+  })
+
+  it('leaves the language run poller running when the review is cleared', async () => {
+    let runs = 0
+    const api = createFakeApi({
+      respond: (entry) => {
+        if (entry.path === TASKS_PATH) return { data: { id: 'task-stays' } }
+        if (entry.path === 'plugins/ai-translation/ui/runs') {
+          runs += 1
+          return { data: { task_id: 'task-stays', outcome: 'running', attempted: runs } }
+        }
+        return { data: null }
+      },
+    })
+    const { controller, scheduler } = buildUiController({ api })
+    await controller.start()
+    await flush()
+    const before = runs
+    assert.ok(scheduler.jobs.length > 0)
+
+    controller.clearReview()
+    assert.ok(scheduler.jobs.length > 0)
+
+    await scheduler.runNext()
+    assert.equal(runs, before + 1)
+  })
+
+  it('clears the apply block when the scope changes before the next apply', async () => {
+    let applyCalls = 0
+    const api = createFakeApi({
+      respond: (entry) => {
+        if (entry.path === UI_SUGGESTIONS_PATH) return { data: { items: [UI_SUGGESTION], total: 1 } }
+        if (entry.path === UI_APPLY_PATH) {
+          applyCalls += 1
+          if (applyCalls === 1) {
+            return Promise.reject({ response: { status: 503, data: { detail: { code: 'outcome_unknown' } } } })
+          }
+          return {
+            data: {
+              written: 1,
+              skipped: 0,
+              invalid: 0,
+              results: [{ suggestion_id: UI_SUGGESTION.suggestion_id, status: 'written' }],
+            },
+          }
+        }
+        return { data: null }
+      },
+    })
+    const { controller, setFilters, setScope } = buildUiController({ api })
+    await controller.enterReview()
+    await controller.apply()
+    assert.equal(controller.blocked(), true)
+
+    setFilters({ language: 'fr', namespace: undefined, namespaceIsNull: false, search: '' })
+    setScope(2)
+    controller.clearReview()
+    assert.equal(controller.blocked(), false)
+
+    await controller.enterReview()
+    const outcome = await controller.apply()
+    assert.equal(outcome.status, 'confirmed')
+    assert.equal(applyCalls, 2)
+  })
+
   it('never displays a review published for a scope that has already changed', async () => {
     const gate = deferred()
     const api = createFakeApi({
@@ -1437,5 +2271,108 @@ describe('createUiTranslationController — explicit existing-table review/apply
     assert.equal(review.reason, 'stale')
     assert.equal(published.length, 0)
     assert.equal(controller.getReview(), null)
+  })
+})
+
+describe('createUiTranslationController — modal capability and the close signal', () => {
+  function modalRunApi() {
+    let runs = 0
+    return createFakeApi({
+      respond: (entry) => {
+        if (entry.path === TASKS_PATH) return { data: { id: 'task-modal' } }
+        if (entry.path === 'plugins/ai-translation/ui/runs') {
+          runs += 1
+          if (runs === 1) {
+            return { data: { task_id: 'task-modal', outcome: 'running', attempted: 1 } }
+          }
+          return {
+            data: {
+              task_id: 'task-modal',
+              outcome: 'finished',
+              attempted: 3,
+              generated: 3,
+              skipped: 0,
+              failed: 0,
+            },
+          }
+        }
+        if (entry.path === UI_SUGGESTIONS_PATH) return { data: { items: [UI_SUGGESTION], total: 1 } }
+        if (entry.path === UI_CANDIDATES_PATH) {
+          return { data: { items: [], eligible_total: 0, missing_total: 0, has_more: false } }
+        }
+        return { data: null }
+      },
+    })
+  }
+
+  it('refreshes the count and publishes nothing when a terminal run arrives on a modal-capable host', async () => {
+    const api = modalRunApi()
+    const { controller, events, published, scheduler } = buildUiController({
+      api,
+      controller: { canOpenReviewModal: () => true },
+    })
+    const suggestionCalls = () =>
+      api.calls.filter((call) => call.path === UI_SUGGESTIONS_PATH).length
+    const before = suggestionCalls()
+
+    await controller.start()
+    await flush()
+    await scheduler.runNext()
+    await flush()
+    await flush()
+
+    // The modal never opens by itself: no session is published, no review is
+    // entered, and the only effect is the fresh counter read.
+    assert.equal(published.length, 0)
+    assert.equal(events.some((event) => event.type === 'review'), false)
+    assert.equal(suggestionCalls(), before + 1)
+  })
+
+  it('still publishes the automatic table review without the modal capability', async () => {
+    const { controller, events, published, scheduler } = buildUiController({ api: modalRunApi() })
+
+    await controller.start()
+    await flush()
+    await scheduler.runNext()
+    await flush()
+
+    const reviewEvent = events.find((event) => event.type === 'review')
+    assert.ok(reviewEvent)
+    assert.equal(reviewEvent.automatic, true)
+    assert.equal(reviewEvent.focus, false)
+    assert.equal(published.length, 1)
+    assert.equal(typeof published[0].onClosed, 'function')
+  })
+
+  it('publishes a callable onClosed that clears drafts, emits review_closed and refreshes the count', async () => {
+    const { controller, api, events, published } = buildUiController({
+      controller: { canOpenReviewModal: () => true },
+    })
+    await controller.enterReview()
+    const payload = published.at(-1)
+    assert.equal(typeof payload.onClosed, 'function')
+
+    controller.setDraftValue(UI_SUGGESTION.suggestion_id, 'Lokal')
+    const suggestionCalls = () =>
+      api.calls.filter((call) => call.path === UI_SUGGESTIONS_PATH).length
+    const before = suggestionCalls()
+
+    payload.onClosed()
+    await flush()
+
+    assert.equal(controller.getReview(), null)
+    assert.equal(events.some((event) => event.type === 'review_closed'), true)
+    assert.equal(suggestionCalls(), before + 1)
+
+    // A confirmed close drops the plugin's draft overrides too.
+    await controller.enterReview()
+    assert.equal(published.at(-1).drafts[0].value, 'Einstellungen')
+
+    // A re-publish after an apply carries the same close signal.
+    const applied = await controller.apply()
+    assert.equal(applied.status, 'confirmed')
+    await flush()
+    const republished = published.filter((entry) => Array.isArray(entry.rows)).at(-1)
+    assert.equal(typeof republished.onClosed, 'function')
   })
 })

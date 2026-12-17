@@ -17,8 +17,10 @@ import {
 import styles from './panel.css?inline'
 import {
   ERROR_COPY,
+  PANEL_STATUS_PATH,
   createPanelTranslationController,
   retryAllowed,
+  statusParamsFor,
 } from './translation-state.js'
 
 const PLUGIN_NAME = 'ai-translation'
@@ -133,13 +135,14 @@ export default function PanelAction({
 
   // Availability (button visibility) + existing suggestions on mount. Both are
   // silent; a failure keeps generation hidden (fail closed) and never blocks the
-  // manual fields.
+  // manual fields. Without an entity id there is nothing to ask for, so the
+  // effect sends no request at all.
   useEffect(() => {
+    const params = statusParamsFor(entityType, entityId)
+    if (!params) return undefined
     let cancelled = false
     api
-      .get('plugins/ai-translation/data/status', {
-        params: { translation_type: entityType, entity_id: entityId },
-      })
+      .get(PANEL_STATUS_PATH, { params })
       .then((response) => {
         if (!cancelled) setAvailable(response?.data?.available === true)
       })

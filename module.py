@@ -20,7 +20,10 @@ from indramesh.sdk import ApiRoutesPlugin, TaskTypeDeclaration, TaskTypePlugin
 from . import admission, cleanup, planning, routes, tasks
 
 # The schema bulk carries its scope in the real Core ``schema_id`` column. Its
-# only start parameter is the optional kind selection; absent = all six kinds.
+# start parameters are the optional kind selection and the optional run limit;
+# absent means all six kinds and the default limit. A run without ``max_items``
+# (including a retry of a task started before the limit existed) still stops at
+# the default, so no run is unbounded.
 SCHEMA_TASK_PARAMETER_SCHEMA = {
     "type": "object",
     "properties": {
@@ -30,7 +33,8 @@ SCHEMA_TASK_PARAMETER_SCHEMA = {
             "minItems": 1,
             "maxItems": len(planning.SCHEMA_TRANSLATION_TYPES),
             "uniqueItems": True,
-        }
+        },
+        "max_items": {"enum": list(planning.RUN_LIMITS)},
     },
     "required": [],
     "additionalProperties": False,
@@ -46,6 +50,7 @@ UI_TASK_PARAMETER_SCHEMA = {
         "namespace": {"type": ["string", "null"], "maxLength": 255},
         "namespace_is_null": {"type": "boolean"},
         "q": {"type": ["string", "null"], "maxLength": 255},
+        "max_items": {"enum": list(planning.RUN_LIMITS)},
     },
     "required": ["target_language"],
     "additionalProperties": False,

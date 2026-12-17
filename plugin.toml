@@ -1,8 +1,8 @@
 name = "ai-translation"
-version = "1.0.1"
+version = "1.2.0"
 author = "IndraMesh"
 license = "Apache-2.0"
-api_version = "1.0.0"
+api_version = "1.0.3"
 # Phase 307 (AITR-01..03): the plugin serves its own AI-translation suggestion
 # API through the Core route-injection contract and owns a PRIVATE suggestion
 # table on its own Alembic chain. No connector; the schema/UI bulk task types
