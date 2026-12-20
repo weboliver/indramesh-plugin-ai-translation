@@ -40,6 +40,7 @@ from indramesh.sdk import (
     CoreDataError,
     TranslationScopeRequest,
     authorize_translation_scope,
+    authorize_translation_scopes,
     check_record_permission,
     require_permission,
 )
@@ -128,6 +129,19 @@ def _parse_uuid(value: str):
         return uuid.UUID(value)
     except (ValueError, TypeError, AttributeError):
         raise HTTPException(status_code=422, detail=_INPUT_REJECTED) from None
+
+
+def _run_limit(value: int) -> int:
+    """Accept only one of the four offered run limits; else the fixed 422.
+
+    The step check is deliberately explicit instead of a Pydantic constraint: a
+    constraint would answer with FastAPI's own error shape that echoes the
+    offending value, while this route answers the plugin's fixed category. A
+    non-numeric input still fails FastAPI's type validation before this runs.
+    """
+    if value not in planning.RUN_LIMITS:
+        raise HTTPException(status_code=422, detail=_INPUT_REJECTED)
+    return value
 
 
 def _ui_language(value: str) -> str:
@@ -244,25 +258,46 @@ def build_router(ctx) -> APIRouter:
     )
     async def data_schema_candidates(
         schema_id: str = Query(min_length=1, max_length=64),
+        limit: int = Query(default=planning.DEFAULT_RUN_LIMIT),
+        translation_types: list[str] | None = Query(default=None),
         user=Depends(require_permission("ai-translation", "data")),
     ):
         """Missing translations per kind for the schema section (authorized only).
 
         Counts only entities the caller may read (each page row is authorized
         before it is counted) and how many of those pairs already wait for
-        review; an unknown schema yields zero rows.
+        review; an unknown schema yields zero rows. The walk stops at ``limit``
+        entities that still need a run and reports ``truncated``;
+        ``translation_types`` narrows it to the caller's selection.
         """
         parsed_schema = _parse_uuid(schema_id)
+        applied_limit = _run_limit(limit)
+        if translation_types is not None and (
+            not translation_types
+            or any(
+                kind not in planning.SCHEMA_TRANSLATION_TYPES
+                for kind in translation_types
+            )
+        ):
+            raise HTTPException(status_code=422, detail=_INPUT_REJECTED)
         try:
             async with ctx.db() as session:
                 open_pairs = await suggestions.open_pairs_for_schema(
                     session, schema_id=parsed_schema
                 )
-            counts = await planning.count_schema_candidates(
-                ctx, parsed_schema, open_pairs=open_pairs, user=user
+            result = await planning.count_schema_candidates(
+                ctx,
+                parsed_schema,
+                open_pairs=open_pairs,
+                limit=applied_limit,
+                translation_types=planning.normalize_translation_types(
+                    translation_types
+                ),
+                user=user,
             )
         except CoreDataError as exc:
             raise _core_data_error(exc) from None
+        counts = result["counts"]
         return SchemaCandidatesResult(
             items=[
                 SchemaCandidateCount(
@@ -271,7 +306,9 @@ def build_router(ctx) -> APIRouter:
                     waiting=counts[kind]["waiting"],
                 )
                 for kind in planning.SCHEMA_TRANSLATION_TYPES
-            ]
+            ],
+            limit=applied_limit,
+            truncated=result["truncated"],
         )
 
     @router.get(
@@ -295,24 +332,36 @@ def build_router(ctx) -> APIRouter:
                 session, schema_id=parsed_schema, limit=SCHEMA_REVIEW_CAP + 1
             )
         has_more = len(rows) > SCHEMA_REVIEW_CAP
-        scopes = {}
-        items = []
-        for row in rows[:SCHEMA_REVIEW_CAP]:
+        capped = rows[:SCHEMA_REVIEW_CAP]
+        keys = []
+        seen = set()
+        for row in capped:
             key = (row.translation_type, row.entity_id)
-            if key not in scopes:
-                try:
-                    scopes[key] = await authorize_translation_scope(
-                        ctx,
+            if key not in seen:
+                seen.add(key)
+                keys.append(key)
+        if keys:
+            try:
+                results = await authorize_translation_scopes(
+                    ctx,
+                    [
                         TranslationScopeRequest(
-                            translation_type=row.translation_type,
-                            entity_id=row.entity_id,
+                            translation_type=translation_type,
+                            entity_id=entity_id,
                             action="read",
-                        ),
-                        user=user,
-                    )
-                except CoreDataError:
-                    scopes[key] = None
-            scope = scopes[key]
+                        )
+                        for translation_type, entity_id in keys
+                    ],
+                    user=user,
+                )
+            except CoreDataError as exc:
+                raise _core_data_error(exc) from None
+            scopes = dict(zip(keys, results))
+        else:
+            scopes = {}
+        items = []
+        for row in capped:
+            scope = scopes.get((row.translation_type, row.entity_id))
             if scope is None or scope.schema_id != parsed_schema:
                 continue
             owners = {owner.entity_type: owner.record_id for owner in scope.record_owners}
@@ -473,7 +522,7 @@ def build_router(ctx) -> APIRouter:
 
     @router.get(
         "/data/runs",
-        response_model=RunStatus,
+        response_model=RunStatus | None,
         dependencies=_RUNS_DEPENDENCIES,
     )
     async def data_runs(
@@ -483,9 +532,10 @@ def build_router(ctx) -> APIRouter:
         """The safe run-status projection for one schema.
 
         The caller's RECORD-level ``read`` decision is resolved BEFORE the run
-        lookup (D-07): a record DENY answers 403 ``not_authorized`` whether or
-        not a run row exists, so the run-specific 404 below can never tell a
-        denied caller that a run exists.
+        lookup: a record DENY answers 403 ``not_authorized`` whether or not a
+        run row exists, so the empty answer below can never tell a denied
+        caller that a run exists. No run is an empty 200 with ``null``, never a
+        404 that would look like an error.
         """
         parsed_schema = _parse_uuid(schema_id)
         if not await check_record_permission(user, "schema", parsed_schema, "read"):
@@ -493,10 +543,7 @@ def build_router(ctx) -> APIRouter:
         async with ctx.db() as session:
             run = await runs.latest_for_schema(session, parsed_schema)
             if run is None:
-                raise HTTPException(
-                    status_code=404,
-                    detail={"code": "not_found", "message": "No translation run found."},
-                )
+                return None
             core_status = await runs.core_task_status(session, run.task_id)
             outcome = runs.projected_outcome(run, core_status)
             return RunStatus(
@@ -525,13 +572,15 @@ def build_router(ctx) -> APIRouter:
         namespace: str | None = Query(default=None, max_length=255),
         namespace_is_null: bool = Query(default=False),
         q: str | None = Query(default=None, max_length=255),
+        limit: int = Query(default=planning.DEFAULT_RUN_LIMIT),
         # ``only_missing`` is accepted for filter-shape parity only; the
         # selection already excludes every non-missing key, so it never changes
-        # the block (D-06).
+        # the block.
         only_missing: bool = Query(default=False),
         user=Depends(require_permission("ai-translation", "ui")),
     ):
         language = _ui_language(target_language)
+        applied_limit = _run_limit(limit)
         try:
             async with ctx.db() as session:
                 block = await planning.plan_ui_candidates(
@@ -541,6 +590,7 @@ def build_router(ctx) -> APIRouter:
                     namespace=namespace,
                     namespace_is_null=namespace_is_null,
                     q=q,
+                    limit=applied_limit,
                     user=user,
                 )
         except CoreDataError as exc:
@@ -562,21 +612,24 @@ def build_router(ctx) -> APIRouter:
 
     @router.get(
         "/ui/runs",
-        response_model=RunStatus,
+        response_model=RunStatus | None,
         dependencies=[_UI_DEPENDENCY, Depends(require_permission("translations", "read"))],
     )
     async def ui_runs(
         target_language: str = Query(min_length=2, max_length=10),
         user=Depends(require_permission("ai-translation", "ui")),
     ):
+        """The safe UI run-status projection for one language.
+
+        No run is an empty 200 with ``null``, never a 404 that would look like
+        an error; the permission chain above is the only gate before the
+        lookup.
+        """
         language = _ui_language(target_language)
         async with ctx.db() as session:
             run = await runs.latest_for_language(session, language)
             if run is None:
-                raise HTTPException(
-                    status_code=404,
-                    detail={"code": "not_found", "message": "No translation run found."},
-                )
+                return None
             core_status = await runs.core_task_status(session, run.task_id)
             outcome = runs.projected_outcome(run, core_status)
             return RunStatus(

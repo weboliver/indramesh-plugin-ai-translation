@@ -28,7 +28,12 @@ SOURCE_TEXT_MAX = 5000
 MAX_PROPOSALS = 200
 MAX_APPLY_ITEMS = 200
 REASON_MAX = 50
-UI_BLOCK_CAP = 100
+# The apply ceiling is the LARGEST run limit, not the default: a block the
+# plugin was allowed to plan with the biggest bound must be submittable in one
+# call. The four offered steps live in ``planning.RUN_LIMITS``; this module is
+# the leaf that the planner imports, so the maximum is spelled out here and
+# pinned to that constant by the plugin's own tests.
+UI_BLOCK_CAP = 1000
 
 
 class FieldGenerateRequest(BaseModel):
@@ -177,11 +182,17 @@ class SchemaCandidateCount(BaseModel):
 
 
 class SchemaCandidatesResult(BaseModel):
-    """The six per-kind counts of the schema section, in canonical kind order."""
+    """The six per-kind counts of the schema section, in canonical kind order.
+
+    ``limit`` is the applied entity bound; ``truncated`` says the check stopped
+    at that bound, so every count is a lower bound ("at least").
+    """
 
     model_config = _STRICT
 
     items: List[SchemaCandidateCount] = Field(default_factory=list)
+    limit: int
+    truncated: bool
 
 
 # --- LLM response shape (strict; validated through the requested model) -------

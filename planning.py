@@ -14,6 +14,7 @@ never aborts the run.
 """
 
 import asyncio
+import contextlib
 import dataclasses
 
 from indramesh.sdk import (
@@ -39,8 +40,10 @@ GENERATION_DEADLINE_SECONDS = 50.0
 GENERATION_MAX_RETRIES = 1
 GENERATION_TEMPERATURE = 0.2
 
-# The page sizes for the two authorized inventory traversals.
-SCHEMA_PAGE_SIZE = 100
+# The page sizes for the two authorized inventory traversals. The schema page
+# uses the maximum the page request allows, so the count walk reads fewer
+# pages for the same inventory.
+SCHEMA_PAGE_SIZE = 200
 UI_CATALOG_PAGE_SIZE = 200
 UI_CHUNK_SIZE = 50
 
@@ -55,8 +58,12 @@ SCHEMA_TRANSLATION_TYPES: tuple[str, ...] = (
     "reference_type",
 )
 
-# The per-run UI block cap (D-06): after every exclusion, at most 100 items.
-UI_BLOCK_CAP = 100
+# The four run limits a caller may choose between, plus the default when none
+# is given. One bound serves both the check and a run so that a large schema
+# makes neither of them unbounded: the check stops after `limit` entities that
+# still need a run, and a run translates at most `max_items` entities.
+RUN_LIMITS: tuple[int, ...] = (100, 200, 500, 1000)
+DEFAULT_RUN_LIMIT = 100
 
 # A systemic provider failure stops the whole run (D-10); an ``invalid_result``
 # is an isolated per-unit failure the run continues past.
@@ -198,32 +205,64 @@ def normalize_translation_types(value):
     return tuple(kind for kind in SCHEMA_TRANSLATION_TYPES if kind in chosen)
 
 
-async def count_schema_candidates(ctx, schema_id, *, open_pairs, user=None):
-    """Missing target pairs per kind, and how many already wait for review.
+async def count_schema_candidates(
+    ctx,
+    schema_id,
+    *,
+    open_pairs,
+    limit=DEFAULT_RUN_LIMIT,
+    translation_types=None,
+    user=None,
+):
+    """Missing target pairs per kind, counted up to ``limit`` actionable entities.
 
     Walks the authorized page traversal (:func:`iter_schema_entities`) so only
     entities the caller may read are counted; ``waiting`` is matched solely
-    against the caller's own pairs. No provider call, no write. Every kind of
-    :data:`SCHEMA_TRANSLATION_TYPES` is present, in canonical order, even at 0.
+    against the caller's own pairs. No provider call, no write.
+
+    The walk stops as soon as ``limit`` entities carry at least one actionable
+    pair (missing and not already waiting for review) and reports
+    ``truncated``, so a schema with many missing translations costs at most
+    ``limit`` entities plus the fully waiting ones between them. An entity whose
+    missing pairs all wait for review costs no provider call in a run and
+    therefore consumes no slot of the limit; its pairs still count in
+    ``waiting``. ``translation_types`` narrows the traversal; ``None`` means
+    every kind. Every kind of :data:`SCHEMA_TRANSLATION_TYPES` is present, in
+    canonical order, even at 0.
     """
     counts = {
         kind: {"missing": 0, "waiting": 0} for kind in SCHEMA_TRANSLATION_TYPES
     }
-    async for projection, targets in iter_schema_entities(ctx, schema_id, user=user):
-        row = counts.get(projection.translation_type)
-        if row is None:
-            continue
-        for target in targets:
-            row["missing"] += 1
-            key = (
-                projection.translation_type,
-                projection.entity_id,
-                target.field,
-                target.language_code,
-            )
-            if key in open_pairs:
-                row["waiting"] += 1
-    return counts
+    counted = 0
+    truncated = False
+    entities = iter_schema_entities(
+        ctx, schema_id, translation_types=translation_types, user=user
+    )
+    async with contextlib.aclosing(entities) as entity_stream:
+        async for projection, targets in entity_stream:
+            row = counts.get(projection.translation_type)
+            if row is None:
+                continue
+            actionable = 0
+            for target in targets:
+                row["missing"] += 1
+                key = (
+                    projection.translation_type,
+                    projection.entity_id,
+                    target.field,
+                    target.language_code,
+                )
+                if key in open_pairs:
+                    row["waiting"] += 1
+                else:
+                    actionable += 1
+            if actionable:
+                counted += 1
+                if counted >= limit:
+                    # Leaving the generator here means no further page is read.
+                    truncated = True
+                    break
+    return {"counts": counts, "truncated": truncated}
 
 
 # --- bounded generation -------------------------------------------------------
@@ -325,14 +364,16 @@ async def plan_ui_candidates(
     namespace: str | None,
     namespace_is_null: bool,
     q: str | None,
+    limit=DEFAULT_RUN_LIMIT,
     user=None,
 ) -> dict:
-    """The at-most-100 eligible missing UI keys of one filter (D-06/D-08/D-12).
+    """The at-most-``limit`` eligible missing UI keys of one filter.
 
     Reads the raw authorized catalog in pages, excludes stored nonempty values,
-    pending/dismissed suggestions and technical-shaped text, THEN caps at 100 —
-    never cap-before-exclusion. ``missing_total`` (target value absent) and
-    ``eligible_total`` (post-exclusion) are reported separately.
+    pending/dismissed suggestions and technical-shaped text, THEN cuts at
+    ``limit`` — never cap-before-exclusion. ``missing_total`` (target value
+    absent), ``eligible_total`` (post-exclusion) and ``has_more`` (relative to
+    the chosen ``limit``) are reported separately.
     """
     missing_total = 0
     eligible: list[UiCandidate] = []
@@ -376,10 +417,10 @@ async def plan_ui_candidates(
 
     eligible.sort(key=lambda candidate: (candidate.namespace or "", candidate.key))
     return {
-        "items": eligible[:UI_BLOCK_CAP],
+        "items": eligible[:limit],
         "eligible_total": len(eligible),
         "missing_total": missing_total,
-        "has_more": len(eligible) > UI_BLOCK_CAP,
+        "has_more": len(eligible) > limit,
     }
 
 

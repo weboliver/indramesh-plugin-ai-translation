@@ -100,6 +100,24 @@
   overflow-wrap: anywhere;
 }
 
+.aitr-schema .aitr-missing-stale {
+  color: hsl(var(--muted-foreground));
+}
+
+.aitr-schema .aitr-limit-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.aitr-schema .aitr-limit-label {
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+  color: hsl(var(--foreground));
+}
+
 .aitr-schema .aitr-notice {
   display: flex;
   align-items: flex-start;
@@ -186,15 +204,28 @@
   background: hsl(var(--card));
 }
 
+.aitr-schema .aitr-run-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.aitr-schema .aitr-run-head > button {
+  flex: none;
+}
+
 .aitr-schema .aitr-run-title {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   margin: 0;
   font-size: 14px;
   font-weight: 600;
   line-height: 20px;
   color: hsl(var(--foreground));
+  overflow-wrap: anywhere;
 }
 
 .aitr-schema .aitr-run-title-error {
@@ -234,6 +265,72 @@
   background: hsl(var(--primary));
 }
 
+/* Queued without a known total: an indeterminate 25% segment on the same
+ * track, static under reduced motion (TaskProgress pattern). */
+.aitr-schema .aitr-run-bar-indeterminate {
+  display: block;
+  width: 25%;
+  height: 100%;
+  background: hsl(var(--primary));
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .aitr-schema .aitr-run-bar-indeterminate {
+    animation: aitr-schema-indeterminate 1.5s ease-in-out infinite;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aitr-schema .aitr-run-bar-indeterminate {
+    width: 100%;
+    background: hsl(var(--muted-foreground) / 0.3);
+  }
+}
+
+@keyframes aitr-schema-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(400%);
+  }
+}
+
+/* The 2-minute worker/stall hint: information, not an error. */
+.aitr-schema .aitr-run-hint {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 0 0;
+  border-top: 1px solid hsl(var(--border));
+}
+
+.aitr-schema .aitr-run-hint-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+  color: hsl(var(--foreground));
+}
+
+.aitr-schema .aitr-run-hint-title svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.aitr-schema .aitr-run-hint-body {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 20px;
+  color: hsl(var(--foreground));
+  overflow-wrap: anywhere;
+}
+
 .aitr-schema .aitr-run-started {
   margin: 0;
   font-size: 12px;
@@ -254,7 +351,7 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .aitr-schema .aitr-run-icon {
+  .aitr-schema .aitr-run-icon-spin {
     animation: aitr-schema-spin 1s linear infinite;
   }
 }
@@ -274,29 +371,33 @@
   .aitr-schema .aitr-actions {
     align-items: stretch;
   }
+
+  .aitr-schema .aitr-limit-row > button {
+    flex: 1 1 100%;
+  }
 }
 
-.aitr-schema .aitr-review {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 0;
-}
-
-.aitr-schema .aitr-review-head {
+/* Review entry at the open-count line (UI-SPEC §4). */
+.aitr-schema .aitr-review-entry {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 8px 16px;
 }
 
-.aitr-schema .aitr-review-title {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 600;
-  line-height: 20px;
-  color: hsl(var(--foreground));
+.aitr-schema .aitr-review-entry .aitr-open-count {
+  flex: 1 1 auto;
+}
+
+@media (max-width: 640px) {
+  .aitr-schema .aitr-review-entry {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .aitr-schema .aitr-review-entry > button {
+    width: 100%;
+  }
 }
 
 .aitr-schema .aitr-review-outcome {
@@ -304,36 +405,7 @@
   font-size: 14px;
   line-height: 20px;
   color: hsl(var(--foreground));
-}
-
-.aitr-schema .aitr-review-list {
-  display: flex;
-  flex-direction: column;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  border: 1px solid hsl(var(--border));
-  border-radius: 8px;
-}
-
-.aitr-schema .aitr-review-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) auto minmax(0, 1.5fr) auto;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 12px;
-  font-size: 14px;
-  line-height: 20px;
-}
-
-.aitr-schema .aitr-review-row + .aitr-review-row {
-  border-top: 1px solid hsl(var(--border));
-}
-
-@media (max-width: 720px) {
-  .aitr-schema .aitr-review-row {
-    grid-template-columns: minmax(0, 1fr) auto;
-  }
+  outline: none;
 }
 
 .aitr-schema .aitr-review-owner {
@@ -351,17 +423,14 @@
   text-decoration: underline;
 }
 
+.aitr-schema .aitr-review-link:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+}
+
 .aitr-schema .aitr-review-type {
   font-size: 12px;
   line-height: 16px;
-  color: hsl(var(--muted-foreground));
-}
-
-.aitr-schema .aitr-review-source {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   color: hsl(var(--muted-foreground));
 }
 
@@ -374,15 +443,311 @@
 
 .aitr-schema .aitr-review-input {
   min-width: 0;
+  flex: 1 1 auto;
 }
 
-.aitr-schema .aitr-review-actions {
+.aitr-schema .aitr-review-edited {
+  font-size: 12px;
+  line-height: 16px;
+  color: hsl(var(--muted-foreground));
+}
+
+/* The plugin-owned native review dialog (D-01, UI-SPEC §5/§6). The element is
+ * always mounted inside this section so these scoped rules apply; the top layer
+ * changes painting, not DOM ancestry. `display:flex` sits under [open] only so
+ * the closed dialog keeps the UA `display:none`. */
+.aitr-schema .aitr-dialog {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  margin: 0;
+  width: min(960px, calc(100vw - 32px));
+  max-height: min(85vh, 800px);
+  padding: 0;
+  overflow: hidden;
+  background: hsl(var(--popover));
+  color: hsl(var(--popover-foreground));
+  border: 1px solid hsl(var(--border));
+  border-radius: var(--radius);
+  box-shadow: 0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1);
+  opacity: 0;
+  transform: translate(-50%, -50%) scale(0.95);
+  transition: opacity 0.15s ease-out, transform 0.15s ease-out, display 0.15s allow-discrete,
+    overlay 0.15s allow-discrete;
+}
+
+.aitr-schema .aitr-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  opacity: 1;
+  transform: translate(-50%, -50%) scale(1);
+
+  @starting-style {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.95);
+  }
+}
+
+.aitr-schema .aitr-dialog::backdrop {
+  background: rgb(0 0 0 / 0.3);
+  backdrop-filter: blur(2px);
+  transition: opacity 0.15s ease-out, display 0.15s allow-discrete, overlay 0.15s allow-discrete;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aitr-schema .aitr-dialog {
+    transition: none;
+  }
+}
+
+.aitr-schema .aitr-dialog-header {
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 24px 24px 16px;
+}
+
+.aitr-schema .aitr-dialog-header > button {
+  flex: none;
+}
+
+.aitr-schema .aitr-dialog-heading {
+  min-width: 0;
+}
+
+.aitr-schema .aitr-dialog-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 28px;
+  color: hsl(var(--foreground));
+  outline: none;
+}
+
+.aitr-schema .aitr-dialog-hint {
+  margin: 4px 0 0;
+  font-size: 14px;
+  line-height: 20px;
+  color: hsl(var(--muted-foreground));
+  overflow-wrap: anywhere;
+}
+
+.aitr-schema .aitr-dialog-toolbar {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 24px 16px;
+  border-bottom: 1px solid hsl(var(--border));
+}
+
+.aitr-schema .aitr-dialog-count {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  color: hsl(var(--foreground));
+  overflow-wrap: anywhere;
+}
+
+.aitr-schema .aitr-dialog-toolbar .aitr-review-outcome {
+  flex: 1 1 100%;
+}
+
+.aitr-schema .aitr-dialog-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.aitr-schema .aitr-dialog-heads {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  column-gap: 16px;
+  padding: 8px 24px;
+  border-bottom: 1px solid hsl(var(--border));
+  background: hsl(var(--popover));
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  color: hsl(var(--muted-foreground));
+}
+
+.aitr-schema .aitr-dialog-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.aitr-schema .aitr-dialog-segment {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  column-gap: 16px;
+  row-gap: 8px;
+  padding: 16px 24px;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.aitr-schema .aitr-dialog-segment + .aitr-dialog-segment {
+  border-top: 1px solid hsl(var(--border));
+}
+
+.aitr-schema .aitr-dialog-context {
+  grid-column: 1;
+  grid-row: 1;
+  min-width: 0;
+}
+
+.aitr-schema .aitr-dialog-source {
+  grid-column: 1;
+  grid-row: 2;
+  min-width: 0;
+  color: hsl(var(--foreground));
+  overflow-wrap: anywhere;
+}
+
+.aitr-schema .aitr-dialog-target {
+  grid-column: 2;
+  grid-row: 2;
+  min-width: 0;
+}
+
+.aitr-schema .aitr-dialog-edited {
+  grid-column: 2;
+  grid-row: 1;
+  justify-self: end;
+  align-self: start;
+}
+
+.aitr-schema .aitr-dialog-actions {
+  grid-column: 2;
+  grid-row: 3;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.aitr-schema .aitr-dialog-target-line {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 8px;
+  min-width: 0;
 }
 
-.aitr-schema .aitr-review-actions svg {
-  width: 16px;
-  height: 16px;
+.aitr-schema .aitr-dialog-target-line .aitr-review-lang {
+  flex: none;
+  min-width: 24px;
+  text-transform: uppercase;
+}
+
+.aitr-schema .aitr-dialog-value {
+  min-width: 0;
+  font-size: 14px;
+  line-height: 20px;
+  color: hsl(var(--foreground));
+  overflow-wrap: anywhere;
+}
+
+.aitr-schema .aitr-dialog-note {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: hsl(var(--muted-foreground));
+}
+
+.aitr-schema .aitr-dialog-row-error {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: #b91c1c;
+  overflow-wrap: anywhere;
+}
+
+.dark .aitr-schema .aitr-dialog-row-error {
+  color: #f87171;
+}
+
+.aitr-schema .aitr-dialog-footer {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 16px 24px;
+  border-top: 1px solid hsl(var(--border));
+}
+
+.aitr-schema .aitr-dialog-footer > button {
+  flex: none;
+}
+
+.aitr-schema .aitr-dialog-more {
+  min-width: 0;
+}
+
+.aitr-schema .aitr-dialog-state {
+  margin: 0;
+  padding: 24px;
+  font-size: 14px;
+  line-height: 20px;
+  color: hsl(var(--muted-foreground));
+}
+
+.aitr-schema .aitr-dialog-state-title {
+  margin: 0 0 4px;
+  font-size: 14px;
+  font-weight: 600;
+  color: hsl(var(--foreground));
+}
+
+.aitr-schema .aitr-dialog-state-body {
+  margin: 0 0 8px;
+  color: hsl(var(--muted-foreground));
+  overflow-wrap: anywhere;
+}
+
+/* Below a 720px dialog width (a ~752px viewport, the dialog keeps 32px of
+ * viewport margin) a segment stacks context, original, suggestion, the Edited
+ * marker and the actions in one column; the column heads are hidden. */
+@media (max-width: 752px) {
+  .aitr-schema .aitr-dialog-heads {
+    display: none;
+  }
+
+  .aitr-schema .aitr-dialog-segment {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .aitr-schema .aitr-dialog-context,
+  .aitr-schema .aitr-dialog-source,
+  .aitr-schema .aitr-dialog-target,
+  .aitr-schema .aitr-dialog-edited,
+  .aitr-schema .aitr-dialog-actions {
+    grid-column: 1;
+    grid-row: auto;
+  }
+
+  .aitr-schema .aitr-dialog-edited {
+    justify-self: start;
+  }
+
+  .aitr-schema .aitr-dialog-actions {
+    justify-content: flex-start;
+  }
+
+  .aitr-schema .aitr-dialog-toolbar > button {
+    width: 100%;
+  }
 }
